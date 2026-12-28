@@ -750,20 +750,23 @@ fn safe_local_folder_path(path: &str) -> Option<PathBuf> {
 }
 
 /// `ImageEffectPathHelpers.IsPathInFolder`: whether `path` is `folder` or inside it, both made safe local paths first.
-/// Folds case only on case-insensitive platforms (Windows and macOS).
+/// Compares exact path components (only normalizing Windows drive-letter case) so case-sensitive volumes on any OS
+/// never match a sibling directory that differs only in letter case.
 pub(crate) fn is_path_in_folder(path: &str, folder: &str) -> bool {
     let (Some(full), Some(folder)) = (safe_local_path(path, false), safe_local_path(folder, true)) else {
         return false;
     };
-    let trim = |p: &FsPath| {
-        let s = p.to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
-        if cfg!(any(windows, target_os = "macos")) {
-            s.to_lowercase()
-        } else {
-            s
+    let normalize_key = |p: &FsPath| {
+        let mut s = p.to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
+        if cfg!(windows) {
+            let b = s.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_uppercase() && b[1] == b':' {
+                s.replace_range(..1, &(b[0].to_ascii_lowercase() as char).to_string());
+            }
         }
+        s
     };
-    let (full, folder) = (trim(&full), trim(&folder));
+    let (full, folder) = (normalize_key(&full), normalize_key(&folder));
     full == folder || full.starts_with(&format!("{folder}{}", std::path::MAIN_SEPARATOR))
 }
 

@@ -15,6 +15,8 @@ pub const MAX_UNCOMPRESSED: u64 = 100_000_000;
 /// indented, each effect's `$type` only its class name (`KnownTypesSerializationBinder.BindToName`).
 pub fn package_json(preset: &ImageEffectPreset) -> String {
     let mut preset = preset.clone();
+    // Never leak a local browser catalog identity into exported packages.
+    preset.other.retain(|(k, _)| k != "CatalogFile");
     for effect in &mut preset.effects {
         let short = effect.type_name().to_string();
         effect.set_raw("$type", serde_json::Value::String(short));
@@ -351,9 +353,11 @@ mod tests {
 
     #[test]
     fn package_json_names_types_by_class_only() {
-        let preset = sharex_core::image_effects::default_presets().remove(0);
+        let mut preset = sharex_core::image_effects::default_presets().remove(0);
+        preset.other.push(("CatalogFile".to_owned(), serde_json::Value::String("Demo.sxie".to_owned())));
         let json = package_json(&preset);
         assert!(json.contains(r#""$type": "Canvas""#), "{json}");
+        assert!(!json.contains("CatalogFile"), "{json}");
         // It reads back with the short names.
         let back: ImageEffectPreset = serde_json::from_str(&json).unwrap();
         assert_eq!(back.effects[0].type_name(), "Canvas");
@@ -504,10 +508,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn case_sensitive_containment_does_not_fold_case_on_linux() {
-        let dir = temp_dir("case-linux");
+    fn case_sensitive_containment_does_not_fold_case() {
+        let dir = temp_dir("case-exact");
+        let dir = if cfg!(target_os = "macos") { dir.canonicalize().unwrap() } else { dir };
         let effects = dir.join("ImageEffects");
         let sibling = dir.join("imageeffects");
         std::fs::create_dir_all(&effects).unwrap();
@@ -545,18 +550,18 @@ mod tests {
         let mut failures = Vec::new();
         for path in &sxies {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-            let raw = match extract(path, &effects_dir) {
-                Ok(Some(json)) => json,
+            let staged = match stage(path, &effects_dir) {
+                Ok(Some(s)) => s,
                 Ok(None) => {
                     failures.push(format!("{name}: missing Config.json"));
                     continue;
                 }
                 Err(e) => {
-                    failures.push(format!("{name}: extract error: {e}"));
+                    failures.push(format!("{name}: stage error: {e}"));
                     continue;
                 }
             };
-            let mut preset: ImageEffectPreset = match serde_json::from_str(&raw) {
+            let mut preset: ImageEffectPreset = match serde_json::from_str(&staged.config_json) {
                 Ok(p) => p,
                 Err(e) => {
                     failures.push(format!("{name}: parse error: {e}"));
@@ -568,7 +573,14 @@ mod tests {
                     failures.push(format!("{name}: unknown effect type {}", eff.type_name()));
                 }
             }
-            sanitize_imported(&mut preset, &effects_dir);
+            let pkg_dir = match staged.commit_into(&effects_dir, &name) {
+                Ok(d) => d,
+                Err(e) => {
+                    failures.push(format!("{name}: commit error: {e}"));
+                    continue;
+                }
+            };
+            sanitize_imported_in_package(&mut preset, pkg_dir.as_deref());
             if let Some(rendered) = crate::apply_preset(&preset, &sample) {
                 if let Ok(out_dir) = std::env::var("SHAREX_SXIE_RENDER_DIR") {
                     let out_path = Path::new(&out_dir).join(format!("{name}.png"));

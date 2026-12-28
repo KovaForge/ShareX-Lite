@@ -3,7 +3,7 @@
 
 use sharex_core::image_effects::ImageEffectPreset;
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// `ImageEffectPackager.ConfigFileName`.
 pub const CONFIG_FILE_NAME: &str = "Config.json";
@@ -59,22 +59,162 @@ fn collect_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// `ImageEffectPackager.ExtractPackage`: the package's images into `destination` (keeping their folders, never
-/// outside it) and its `Config.json`, or `None` without one. A package over 100 MB unpacked is refused.
-pub fn extract(package: &Path, destination: &Path) -> std::io::Result<Option<String>> {
-    extract_within(package, destination, MAX_UNCOMPRESSED)
+/// A package extracted into a private staging directory inside the effects folder.
+/// Dropping without calling [`StagedPackage::commit_into`] deletes the staging directory.
+pub struct StagedPackage {
+    pub config_json: String,
+    staging_dir: PathBuf,
+    has_assets: bool,
+    committed: bool,
 }
 
+impl StagedPackage {
+    pub fn has_assets(&self) -> bool {
+        self.has_assets
+    }
+
+    /// Publishes staged assets into a freshly created, package-owned folder inside `effects_folder`.
+    /// Returns `Ok(None)` when the package had no image assets (and cleans up the staging directory).
+    pub fn commit_into(mut self, effects_folder: &Path, slug: &str) -> std::io::Result<Option<PathBuf>> {
+        if !self.has_assets {
+            let _ = std::fs::remove_dir_all(&self.staging_dir);
+            self.committed = true;
+            return Ok(None);
+        }
+        let pkg_dir = create_unique_dir(effects_folder, slug)?;
+        let move_res = move_dir_contents(&self.staging_dir, &pkg_dir);
+        if let Err(err) = move_res {
+            let _ = std::fs::remove_dir_all(&pkg_dir);
+            return Err(err);
+        }
+        let _ = std::fs::remove_dir_all(&self.staging_dir);
+        self.committed = true;
+        Ok(Some(pkg_dir))
+    }
+}
+
+impl Drop for StagedPackage {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.staging_dir);
+        }
+    }
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() { "effect".to_owned() } else { cleaned }
+}
+
+fn create_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(parent)?;
+    if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other("refusing to create directory inside a symlink"));
+    }
+    let slug = sanitize_slug(prefix);
+    let pid = std::process::id();
+    for attempt in 0..1000u32 {
+        let name = if attempt == 0 && !prefix.starts_with(".staging-") {
+            slug.clone()
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            if prefix.starts_with(".staging-") {
+                format!("{prefix}-{pid}-{nanos}-{attempt}")
+            } else {
+                format!("{slug}-{attempt}")
+            }
+        };
+        let candidate = parent.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create unique package directory",
+    ))
+}
+
+fn move_dir_contents(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        std::fs::rename(&src, &dst)?;
+    }
+    Ok(())
+}
+
+fn check_no_symlink_under(root: &Path, relative: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other("refusing to extract into a symlink"));
+    }
+    let mut current = root.to_path_buf();
+    for comp in relative.components() {
+        current.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::other("refusing to extract through a symlink"));
+        }
+    }
+    Ok(())
+}
+
+/// Extracts `package` into an exclusive private staging directory under `effects_folder` so invalid or
+/// duplicate imports never leave files behind or overwrite existing presets' assets.
+pub fn stage(package: &Path, effects_folder: &Path) -> std::io::Result<Option<StagedPackage>> {
+    std::fs::create_dir_all(effects_folder)?;
+    let staging_dir = create_unique_dir(effects_folder, ".staging-sxie")?;
+    let mut guard = StagedPackage {
+        config_json: String::new(),
+        staging_dir: staging_dir.clone(),
+        has_assets: false,
+        committed: false,
+    };
+    let (config, has_assets) = extract_within_counting(package, &staging_dir, MAX_UNCOMPRESSED)?;
+    let Some(config_json) = config else {
+        return Ok(None);
+    };
+    guard.config_json = config_json;
+    guard.has_assets = has_assets;
+    Ok(Some(guard))
+}
+
+/// `ImageEffectPackager.ExtractPackage`: the package's images into `destination` (keeping their folders, never
+/// outside it or through symlinks) and its `Config.json`, or `None` without one. A package over 100 MB unpacked is refused.
+pub fn extract(package: &Path, destination: &Path) -> std::io::Result<Option<String>> {
+    Ok(extract_within_counting(package, destination, MAX_UNCOMPRESSED)?.0)
+}
+
+#[cfg(test)]
 fn extract_within(package: &Path, destination: &Path, limit: u64) -> std::io::Result<Option<String>> {
+    Ok(extract_within_counting(package, destination, limit)?.0)
+}
+
+fn extract_within_counting(package: &Path, destination: &Path, limit: u64) -> std::io::Result<(Option<String>, bool)> {
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(package)?)).map_err(std::io::Error::other)?;
     let total: u64 = (0..archive.len()).filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.size())).sum();
     if total > limit {
         return Err(std::io::Error::other(format!("the package is {total} bytes unpacked, more than {limit}")));
     }
     std::fs::create_dir_all(destination)?;
+    if std::fs::symlink_metadata(destination).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other("refusing to extract into a symlink"));
+    }
     // The declared sizes can lie: the bytes really written count against the same limit.
     let mut budget = limit;
     let mut config = None;
+    let mut has_assets = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(std::io::Error::other)?;
         if entry.is_dir() || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
@@ -88,11 +228,22 @@ fn extract_within(package: &Path, destination: &Path, limit: u64) -> std::io::Re
             if file_name.is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
                 continue;
             }
+            check_no_symlink_under(destination, relative)?;
             let target = destination.join(relative);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
+                check_no_symlink_under(destination, relative.parent().unwrap_or(Path::new("")))?;
             }
-            let mut out = std::fs::File::create(&target)?;
+            let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Err(std::io::Error::other("refusing to extract over a symlink"));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let written = std::io::copy(&mut entry.by_ref().take(budget + 1), &mut out)?;
             if written > budget {
                 drop(out);
@@ -100,6 +251,7 @@ fn extract_within(package: &Path, destination: &Path, limit: u64) -> std::io::Re
                 return Err(std::io::Error::other(format!("the package unpacks to more than {limit} bytes")));
             }
             budget -= written;
+            has_assets = true;
         } else if config.is_none() && name.eq_ignore_ascii_case(CONFIG_FILE_NAME) {
             let mut text = String::new();
             let read = entry.by_ref().take(budget + 1).read_to_string(&mut text)? as u64;
@@ -110,7 +262,28 @@ fn extract_within(package: &Path, destination: &Path, limit: u64) -> std::io::Re
             config = Some(sharex_core::settings::strip_bom(&text).to_string());
         }
     }
-    Ok(config)
+    Ok((config, has_assets))
+}
+
+/// Sanitizes an imported preset against its own package-owned directory. When `package_folder` is `None`
+/// (the package bundled no images), all image/folder effect paths are cleared so it cannot reference
+/// other presets' assets or arbitrary files on disk.
+pub fn sanitize_imported_in_package(preset: &mut ImageEffectPreset, package_folder: Option<&Path>) {
+    let Some(pkg_dir) = package_folder else {
+        for effect in &mut preset.effects {
+            let prop = match effect.type_name() {
+                "DrawImage" => "ImageLocation",
+                "DrawBackgroundImage" => "ImageFilePath",
+                "DrawParticles" => "ImageFolder",
+                _ => continue,
+            };
+            if !effect.text(prop).is_empty() {
+                effect.set_text(prop, "");
+            }
+        }
+        return;
+    };
+    sanitize_imported(preset, pkg_dir);
 }
 
 /// `ImageEffectsViewModel.SanitizeImportedPreset`: an imported preset's image paths are kept only when they are in
@@ -145,7 +318,9 @@ pub fn sanitize_imported(preset: &mut ImageEffectPreset, effects_folder: &Path) 
 fn resolve_package_var(raw: &str, effects_folder: &Path) -> Option<String> {
     const VAR: &str = "%shareximageeffects%";
     let trimmed = raw.trim();
-    if trimmed.len() <= VAR.len() || !trimmed[..VAR.len()].eq_ignore_ascii_case(VAR) {
+    // Boundary-safe prefix check so malformed UTF-8 near byte 20 never panics.
+    let prefix = trimmed.get(..VAR.len())?;
+    if trimmed.len() <= VAR.len() || !prefix.eq_ignore_ascii_case(VAR) {
         return None;
     }
     let after = &trimmed[VAR.len()..];
@@ -279,6 +454,68 @@ mod tests {
         let resolved = preset.effects[0].text("ImageLocation");
         assert_eq!(resolved, effects.join("Frame").join("logo.png").to_string_lossy());
         assert_eq!(preset.effects[1].text("ImageFilePath"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unicode_near_package_var_boundary_does_not_panic() {
+        let dir = temp_dir("pkgvar-utf8");
+        let effects = dir.join("ImageEffects");
+        let mut preset = ImageEffectPreset::default();
+        let mut eff = PresetEffect::new(effect_def("DrawImage").unwrap());
+        // 19 ASCII bytes followed by 2-byte 'é' splits across byte index 20 (VAR.len()).
+        eff.set_text("ImageLocation", "aaaaaaaaaaaaaaaaaaaé\\logo.png");
+        preset.effects = vec![eff];
+        sanitize_imported(&mut preset, &effects);
+        assert_eq!(preset.effects[0].text("ImageLocation"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_refuses_symlinks_in_destination_and_stage_cleans_up_invalid_package() {
+        let dir = temp_dir("symlink-stage");
+        let effects = dir.join("ImageEffects");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&effects).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = effects.join("Frame");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let sxie = dir.join("Frame.sxie");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&sxie).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("Frame/logo.png", opts).unwrap();
+            zip.write_all(b"evil").unwrap();
+            zip.start_file("Config.json", opts).unwrap();
+            zip.write_all(b"{invalid").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(extract(&sxie, &effects).is_err());
+        assert!(!outside.join("logo.png").exists());
+
+        // Staging extracts privately and cleans up on drop without touching effects folder.
+        let staged = stage(&sxie, &effects).unwrap().unwrap();
+        let staging_path = staged.staging_dir.clone();
+        assert!(staging_path.exists());
+        drop(staged);
+        assert!(!staging_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn case_sensitive_containment_does_not_fold_case_on_linux() {
+        let dir = temp_dir("case-linux");
+        let effects = dir.join("ImageEffects");
+        let sibling = dir.join("imageeffects");
+        std::fs::create_dir_all(&effects).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(!crate::drawings::is_path_in_folder(
+            &sibling.join("a.png").to_string_lossy(),
+            &effects.to_string_lossy(),
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

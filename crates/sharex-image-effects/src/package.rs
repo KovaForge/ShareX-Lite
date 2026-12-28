@@ -77,6 +77,9 @@ fn extract_within(package: &Path, destination: &Path, limit: u64) -> std::io::Re
     let mut config = None;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(std::io::Error::other)?;
+        if entry.is_dir() || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            continue;
+        }
         let name = entry.name().map_err(std::io::Error::other)?.replace('\\', "/");
         let file_name = name.rsplit('/').next().unwrap_or("").to_string();
         if sharex_core::files::is_image_file(Path::new(&file_name)) {
@@ -112,6 +115,9 @@ fn extract_within(package: &Path, destination: &Path, limit: u64) -> std::io::Re
 
 /// `ImageEffectsViewModel.SanitizeImportedPreset`: an imported preset's image paths are kept only when they are in
 /// the image effects folder, so a package can't point an effect at any file on the computer.
+///
+/// Package paths written on Windows commonly use `%ShareXImageEffects%\Folder\file.png`; we resolve that prefix
+/// against `effects_folder` with native path separators and still verify strict containment inside `effects_folder`.
 pub fn sanitize_imported(preset: &mut ImageEffectPreset, effects_folder: &Path) {
     let folder = effects_folder.to_string_lossy();
     for effect in &mut preset.effects {
@@ -121,11 +127,39 @@ pub fn sanitize_imported(preset: &mut ImageEffectPreset, effects_folder: &Path) 
             "DrawParticles" => "ImageFolder",
             _ => continue,
         };
-        let path = effect.text(prop);
-        if !path.is_empty() && !crate::drawings::is_path_in_folder(&path, &folder) {
+        let raw = effect.text(prop);
+        if raw.is_empty() {
+            continue;
+        }
+        let candidate = resolve_package_var(&raw, effects_folder).unwrap_or_else(|| raw.clone());
+        if crate::drawings::is_path_in_folder(&candidate, &folder) {
+            if candidate != raw {
+                effect.set_text(prop, &candidate);
+            }
+        } else {
             effect.set_text(prop, "");
         }
     }
+}
+
+fn resolve_package_var(raw: &str, effects_folder: &Path) -> Option<String> {
+    const VAR: &str = "%shareximageeffects%";
+    let trimmed = raw.trim();
+    if trimmed.len() <= VAR.len() || !trimmed[..VAR.len()].eq_ignore_ascii_case(VAR) {
+        return None;
+    }
+    let after = &trimmed[VAR.len()..];
+    let after = after.strip_prefix(['/', '\\'])?;
+    let normalized = after.replace('\\', "/");
+    let rel = Path::new(&normalized);
+    if normalized.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let mut full = effects_folder.to_path_buf();
+    for comp in rel.components() {
+        full.push(comp.as_os_str());
+    }
+    Some(full.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -227,5 +261,87 @@ mod tests {
         assert!(!preset.effects[0].text("ImageLocation").is_empty());
         assert_eq!(preset.effects[1].text("ImageFilePath"), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_package_var_paths_resolve_inside_effects_folder_and_reject_escapes() {
+        let dir = temp_dir("pkgvar");
+        let dir = if cfg!(target_os = "macos") { dir.canonicalize().unwrap() } else { dir };
+        let effects = dir.join("ImageEffects");
+        std::fs::create_dir_all(effects.join("Frame")).unwrap();
+        let mut preset = ImageEffectPreset::default();
+        let mut ok_img = PresetEffect::new(effect_def("DrawImage").unwrap());
+        ok_img.set_text("ImageLocation", r"%ShareXImageEffects%\Frame\logo.png");
+        let mut escape = PresetEffect::new(effect_def("DrawBackgroundImage").unwrap());
+        escape.set_text("ImageFilePath", r"%ShareXImageEffects%\..\secret.png");
+        preset.effects = vec![ok_img, escape];
+        sanitize_imported(&mut preset, &effects);
+        let resolved = preset.effects[0].text("ImageLocation");
+        assert_eq!(resolved, effects.join("Frame").join("logo.png").to_string_lossy());
+        assert_eq!(preset.effects[1].text("ImageFilePath"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Optional live check over all downloaded `.sxie` packages (set `SHAREX_SXIE_CORPUS_DIR` to run).
+    #[test]
+    fn corpus_packages_import_and_render_without_error() {
+        let Ok(corpus) = std::env::var("SHAREX_SXIE_CORPUS_DIR") else {
+            return;
+        };
+        let corpus_dir = Path::new(&corpus);
+        let mut sxies: Vec<_> = std::fs::read_dir(corpus_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sxie")))
+            .collect();
+        sxies.sort();
+        assert!(!sxies.is_empty(), "No .sxie files in {corpus}");
+
+        let work = temp_dir("corpus");
+        let work = if cfg!(target_os = "macos") { work.canonicalize().unwrap() } else { work };
+        let effects_dir = work.join("ImageEffects");
+        let mut sample = image::RgbaImage::new(320, 200);
+        for (x, y, px) in sample.enumerate_pixels_mut() {
+            *px = image::Rgba([((x * 255) / 320) as u8, ((y * 255) / 200) as u8, 200, 255]);
+        }
+
+        let mut failures = Vec::new();
+        for path in &sxies {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let raw = match extract(path, &effects_dir) {
+                Ok(Some(json)) => json,
+                Ok(None) => {
+                    failures.push(format!("{name}: missing Config.json"));
+                    continue;
+                }
+                Err(e) => {
+                    failures.push(format!("{name}: extract error: {e}"));
+                    continue;
+                }
+            };
+            let mut preset: ImageEffectPreset = match serde_json::from_str(&raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    failures.push(format!("{name}: parse error: {e}"));
+                    continue;
+                }
+            };
+            for eff in &preset.effects {
+                if eff.def().is_none() {
+                    failures.push(format!("{name}: unknown effect type {}", eff.type_name()));
+                }
+            }
+            sanitize_imported(&mut preset, &effects_dir);
+            if let Some(rendered) = crate::apply_preset(&preset, &sample) {
+                if let Ok(out_dir) = std::env::var("SHAREX_SXIE_RENDER_DIR") {
+                    let out_path = Path::new(&out_dir).join(format!("{name}.png"));
+                    let _ = rendered.save(out_path);
+                }
+            } else {
+                failures.push(format!("{name}: apply_preset returned None"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work);
+        assert!(failures.is_empty(), "Corpus failures ({}/{}):\n{}", failures.len(), sxies.len(), failures.join("\n"));
     }
 }

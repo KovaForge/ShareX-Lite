@@ -1,5 +1,136 @@
 namespace settings
 
-test "scaffold_smoke" {
-    assert(placeholder())
+test "defaults_match_minimal_scope" {
+    let s = default_settings()
+    assert s.version == 1
+    assert s.filename_pattern == "ShareX_%y-%mo-%d_%h-%mi-%s"
+    assert s.copy_image_to_clipboard
+    assert s.copy_url_to_clipboard
+    assert s.save_to_folder
+    assert s.hotkeys.r#region == "PrintScreen"
+    assert s.hotkeys.scrolling == "Ctrl+Shift+PrintScreen"
+    assert s.hotkeys.record == "Shift+PrintScreen"
+    assert !s.s3.enabled
+    assert s.s3.bucket.is_empty()
+}
+
+test "json_round_trip_and_no_secrets" {
+    let s = Settings {
+        version: 1,
+        save_folder: "/tmp/captures",
+        filename_pattern: "Shot_%y-%mo-%d_%h-%mi-%s",
+        copy_image_to_clipboard: true,
+        copy_url_to_clipboard: false,
+        save_to_folder: true,
+        hotkeys: Hotkeys {
+            r#region: "Ctrl+Shift+1",
+            scrolling: "Ctrl+Shift+2",
+            record: "Ctrl+Shift+3",
+        },
+        s3: S3Config {
+            enabled: true,
+            endpoint: "https://s3.example.test",
+            r#region: "us-east-1",
+            bucket: "my-bucket",
+            object_prefix: "shots/",
+            custom_domain: "cdn.example.test",
+            path_style: true,
+        },
+    }
+    let encoded = std.json.encode_pretty(s)
+    assert encoded.contains("\"region\"")
+    assert !encoded.contains("secret")
+    assert !encoded.contains("access_key")
+    let decoded = std.json.decode<Settings>(encoded)?
+    assert decoded == s
+}
+
+test "missing_file_returns_defaults" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-settings-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("missing.json")?
+        let loaded = load(path)?
+        assert loaded == default_settings()
+    }
+}
+
+test "malformed_json_fails_cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-settings-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("settings.json")?
+        std.sys.write_text(path, "{ not valid json")?
+        let res: Result<Settings, Error> = try load(path)
+        assert res is .Err(.MalformedJson { .. })
+    }
+}
+
+test "save_and_load_round_trip_in_temp_dir" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-settings-rt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nested/dir/settings.json")?
+        let s = Settings {
+            save_folder: dir.path(),
+            ..default_settings()
+        }
+        save(path, s)?
+        assert std.sys.Fs.exists(path)?
+        let loaded = load(path)?
+        assert loaded == s
+    }
+}
+
+test "validate_rejects_invalid_configurations" {
+    let base = Settings {
+        save_folder: "/tmp/out",
+        ..default_settings()
+    }
+    assert (try validate(base)) is .Ok(_)
+
+    let zero_ver = Settings { version: 0, ..base.clone() }
+    assert (try validate(zero_ver)) is .Err(.Invalid { field: "version", .. })
+
+    let empty_folder = Settings { save_folder: "   ", save_to_folder: true, ..base.clone() }
+    assert (try validate(empty_folder)) is .Err(.Invalid { field: "save_folder", .. })
+
+    let folder_ok_when_disabled = Settings { save_folder: "", save_to_folder: false, ..base.clone() }
+    assert (try validate(folder_ok_when_disabled)) is .Ok(_)
+
+    let traversal_pat = Settings { filename_pattern: "../evil_%y", ..base.clone() }
+    assert (try validate(traversal_pat)) is .Err(.Invalid { field: "filename_pattern", .. })
+
+    let slash_pat = Settings { filename_pattern: "sub/shot_%y", ..base.clone() }
+    assert (try validate(slash_pat)) is .Err(.Invalid { field: "filename_pattern", .. })
+
+    let dup_hotkeys = Settings {
+        hotkeys: Hotkeys { r#region: "F1", scrolling: "F1", record: "F3" },
+        ..base.clone()
+    }
+    assert (try validate(dup_hotkeys)) is .Err(.Invalid { field: "hotkeys.scrolling", .. })
+
+    let s3_no_bucket = Settings {
+        s3: S3Config { enabled: true, r#region: "us-east-1", bucket: "", ..default_s3_config() },
+        ..base.clone()
+    }
+    assert (try validate(s3_no_bucket)) is .Err(.Invalid { field: "s3.bucket", .. })
+
+    let s3_no_region = Settings {
+        s3: S3Config { enabled: true, r#region: "", bucket: "shots", ..default_s3_config() },
+        ..base.clone()
+    }
+    assert (try validate(s3_no_region)) is .Err(.Invalid { field: "s3.region", .. })
+
+    let s3_bad_scheme = Settings {
+        s3: S3Config {
+            enabled: true,
+            r#region: "us-east-1",
+            bucket: "shots",
+            endpoint: "ftp://example.test",
+            ..default_s3_config()
+        },
+        ..base.clone()
+    }
+    assert (try validate(s3_bad_scheme)) is .Err(.Invalid { field: "s3.endpoint", .. })
 }

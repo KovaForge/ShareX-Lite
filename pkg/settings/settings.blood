@@ -1,5 +1,299 @@
 namespace settings
 
-pub fn placeholder() -> bool {
-    true
+/// Minimal default hotkey bindings for ShareX-Lite actions.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Hotkeys {
+    pub r#region: str = "PrintScreen"
+    pub scrolling: str = "Ctrl+Shift+PrintScreen"
+    pub record: str = "Shift+PrintScreen"
+}
+
+/// Non-secret S3 upload settings. Secret keys are never stored in settings JSON.
+@derive(std.Eq, std.Show, std.Json)
+pub struct S3Config {
+    pub enabled: bool = false
+    pub endpoint: str = ""
+    pub r#region: str = ""
+    pub bucket: str = ""
+    pub object_prefix: str = ""
+    pub custom_domain: str = ""
+    pub path_style: bool = false
+}
+
+/// Persistent application settings stored as JSON.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Settings {
+    pub version: u64 = 1
+    pub save_folder: str = ""
+    pub filename_pattern: str = "ShareX_%y-%mo-%d_%h-%mi-%s"
+    pub copy_image_to_clipboard: bool = true
+    pub copy_url_to_clipboard: bool = true
+    pub save_to_folder: bool = true
+    pub hotkeys: Hotkeys = Hotkeys {}
+    pub s3: S3Config = S3Config {}
+}
+
+/// Recoverable errors raised while loading, validating, or saving settings.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Io { path: str, detail: str }
+    MalformedJson { path: str, at: u64, detail: str }
+    Invalid { field: str, reason: str }
+}
+
+/// Returns a human-readable message describing a settings error.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .Io { path, detail } => "settings I/O error at '$path': $detail"
+        .MalformedJson { path, at, detail } => "malformed settings JSON at '$path' (byte $at): $detail"
+        .Invalid { field, reason } => "invalid setting '$field': $reason"
+    }
+}
+
+/// Returns the default minimal hotkey configuration.
+pub fn default_hotkeys() -> Hotkeys {
+    Hotkeys {
+        r#region: "PrintScreen",
+        scrolling: "Ctrl+Shift+PrintScreen",
+        record: "Shift+PrintScreen",
+    }
+}
+
+/// Returns the default disabled S3 upload configuration.
+pub fn default_s3_config() -> S3Config {
+    S3Config {
+        enabled: false,
+        endpoint: "",
+        r#region: "",
+        bucket: "",
+        object_prefix: "",
+        custom_domain: "",
+        path_style: false,
+    }
+}
+
+/// Returns the default ShareX-Lite settings.
+pub fn default_settings() -> Settings {
+    Settings {
+        version: 1,
+        save_folder: "",
+        filename_pattern: "ShareX_%y-%mo-%d_%h-%mi-%s",
+        copy_image_to_clipboard: true,
+        copy_url_to_clipboard: true,
+        save_to_folder: true,
+        hotkeys: default_hotkeys(),
+        s3: default_s3_config(),
+    }
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Returns the platform-standard path to `settings.json`.
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => {
+            if env_non_empty("APPDATA") is .Some(appdata) {
+                return "$appdata\\ShareX-Lite\\settings.json"
+            }
+            if env_non_empty("USERPROFILE") is .Some(profile) {
+                return "$profile\\AppData\\Roaming\\ShareX-Lite\\settings.json"
+            }
+            "ShareX-Lite\\settings.json"
+        }
+        .MacOs => {
+            if env_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Library/Application Support/ShareX-Lite/settings.json")
+            }
+            "ShareX-Lite/settings.json"
+        }
+        _ => {
+            if env_non_empty("XDG_CONFIG_HOME") is .Some(cfg) {
+                return std.path.join(cfg, "sharex-lite/settings.json")
+            }
+            if env_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, ".config/sharex-lite/settings.json")
+            }
+            "sharex-lite/settings.json"
+        }
+    }
+}
+
+/// Returns the platform-standard default capture output folder.
+pub fn default_save_folder() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => {
+            if env_non_empty("USERPROFILE") is .Some(profile) {
+                return "$profile\\Pictures\\ShareX-Lite"
+            }
+            "ShareX-Lite"
+        }
+        .MacOs => {
+            if env_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Pictures/ShareX-Lite")
+            }
+            "ShareX-Lite"
+        }
+        _ => {
+            if env_non_empty("XDG_PICTURES_DIR") is .Some(pics) {
+                return std.path.join(pics, "ShareX-Lite")
+            }
+            if env_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Pictures/ShareX-Lite")
+            }
+            "ShareX-Lite"
+        }
+    }
+}
+
+priv fn has_control_char(text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_whitespace(text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_hotkeys(h: Hotkeys) fails { Error } {
+    let r = h.r#region.trim()
+    let sc = h.scrolling.trim()
+    let rec = h.record.trim()
+    if r.is_empty() {
+        fail .Invalid { field: "hotkeys.region", reason: "must not be empty" }
+    }
+    if sc.is_empty() {
+        fail .Invalid { field: "hotkeys.scrolling", reason: "must not be empty" }
+    }
+    if rec.is_empty() {
+        fail .Invalid { field: "hotkeys.record", reason: "must not be empty" }
+    }
+    if r == sc {
+        fail .Invalid { field: "hotkeys.scrolling", reason: "duplicates hotkeys.region" }
+    }
+    if r == rec || sc == rec {
+        fail .Invalid { field: "hotkeys.record", reason: "duplicates another hotkey binding" }
+    }
+}
+
+priv fn validate_s3(cfg: S3Config) fails { Error } {
+    if !cfg.enabled {
+        return
+    }
+    if cfg.bucket.trim().is_empty() {
+        fail .Invalid { field: "s3.bucket", reason: "required when S3 upload is enabled" }
+    }
+    if cfg.r#region.trim().is_empty() {
+        fail .Invalid { field: "s3.region", reason: "required when S3 upload is enabled" }
+    }
+    let ep = cfg.endpoint.trim()
+    if !ep.is_empty() {
+        if !(ep.starts_with("https://") || ep.starts_with("http://")) {
+            fail .Invalid { field: "s3.endpoint", reason: "must start with https:// or http://" }
+        }
+        if has_whitespace(ep) || has_control_char(ep) {
+            fail .Invalid { field: "s3.endpoint", reason: "must not contain whitespace or control characters" }
+        }
+    }
+    let domain = cfg.custom_domain.trim()
+    if !domain.is_empty() && (has_whitespace(domain) || has_control_char(domain)) {
+        fail .Invalid { field: "s3.custom_domain", reason: "must not contain whitespace or control characters" }
+    }
+}
+
+/// Validates settings fields before saving or accepting loaded configuration.
+pub fn validate(s: Settings) fails { Error } {
+    if s.version == 0 {
+        fail .Invalid { field: "version", reason: "must be at least 1" }
+    }
+    if s.save_to_folder && s.save_folder.trim().is_empty() {
+        fail .Invalid { field: "save_folder", reason: "required when save_to_folder is enabled" }
+    }
+    let pat = s.filename_pattern.trim()
+    if pat.is_empty() {
+        fail .Invalid { field: "filename_pattern", reason: "must not be empty" }
+    }
+    if pat.contains("/") || pat.contains("\\") || pat.contains("..") || has_control_char(pat) {
+        fail .Invalid { field: "filename_pattern", reason: "must not contain path separators, '..', or control characters" }
+    }
+    validate_hotkeys(s.hotkeys)?
+    validate_s3(s.s3)?
+}
+
+/// Loads and validates settings from `path`. Returns `default_settings()` when the file is missing.
+pub fn load(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail .Invalid { field: "path", reason: "settings path must not be empty" }
+    }
+    let found = std.sys.Fs.exists(trimmed) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail .Io { path: err_path, detail: "$kind" }
+        }
+    }
+    if !found {
+        return default_settings()
+    }
+    let raw = std.sys.Fs.read_text(trimmed) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                return default_settings()
+            }
+            fail .Io { path: err_path, detail: "$kind" }
+        }
+        std.Malformed { .. } => {
+            fail .MalformedJson { path: trimmed.clone(), at: 0, detail: "file is not valid UTF-8" }
+        }
+    }
+    let decoded = std.json.decode<Settings>(raw) catch {
+        std.json.Bad { at, expected, .. } => {
+            fail .MalformedJson { path: trimmed.clone(), at, detail: "expected $expected" }
+        }
+    }
+    validate(decoded)?
+    decoded
+}
+
+/// Validates and atomically writes `s` as pretty-printed JSON to `path`.
+pub fn save(path: str, s: Settings) needs { std.sys.Fs } fails { Error } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail .Invalid { field: "path", reason: "settings path must not be empty" }
+    }
+    validate(s)?
+    let parent_opt: Option<str> = (try std.path.parent(trimmed)).ok()
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail .Io { path: err_path, detail: "$kind" }
+            }
+        }
+    }
+    let encoded: str = std.json.encode_pretty(s)
+    let text: str = "$encoded\n"
+    std.sys.Fs.write_atomic(trimmed, text) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail .Io { path: err_path, detail: "$kind" }
+        }
+    }
 }

@@ -1,5 +1,337 @@
+/// Screen capture pipeline, PNG inspection, and Stage 1 demo image generator.
 namespace capture
 
-pub fn placeholder() -> bool {
-    true
+/// Screen region rectangle in pixel coordinates.
+@derive(Copy, std.Eq, std.Show)
+pub struct Rect {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// Pixel dimensions parsed from a PNG header.
+@derive(Copy, std.Eq, std.Show)
+pub struct Dimensions {
+    pub width: u64
+    pub height: u64
+}
+
+/// Captured or synthesized image encoded as PNG bytes.
+@derive(std.Eq, std.Show)
+pub struct CapturedImage {
+    pub width: u64
+    pub height: u64
+    pub png_bytes: Vec<u8>
+}
+
+/// Recoverable errors raised while capturing, encoding, or inspecting images.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidDimensions { width: u64, height: u64 }
+    EncodeFailed { detail: str }
+    InvalidPng { detail: str }
+    UnsupportedPlatform { os: std.os.Os }
+    CommandFailed { program: str, detail: str }
+    Io { path: str, detail: str }
+}
+
+/// Returns a human-readable message describing a capture error.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .InvalidDimensions { width, height } => "invalid capture dimensions: ${width}x${height}"
+        .EncodeFailed { detail } => "PNG encode failed: $detail"
+        .InvalidPng { detail } => "invalid PNG data: $detail"
+        .UnsupportedPlatform { os } => "screen capture is not supported on this platform ($os)"
+        .CommandFailed { program, detail } => "capture command '$program' failed: $detail"
+        .Io { path, detail } => "capture I/O error at '$path': $detail"
+    }
+}
+
+/// Formats a region rectangle for Wayland `grim -g` (`"x,y wxh"`).
+pub fn format_grim_geometry(r: Rect) -> str {
+    "${r.x},${r.y} ${r.width}x${r.height}"
+}
+
+/// Validates the 8-byte PNG signature and IHDR chunk, returning width and height.
+pub fn png_dimensions(bytes: [u8]) -> Option<Dimensions> {
+    // 8-byte signature + 4-byte len + 4-byte "IHDR" + 13-byte payload + 4-byte CRC.
+    if bytes.len() < 33 {
+        return .None
+    }
+    if bytes[0] != 0x89 || bytes[1] != 0x50 || bytes[2] != 0x4e || bytes[3] != 0x47
+        || bytes[4] != 0x0d || bytes[5] != 0x0a || bytes[6] != 0x1a || bytes[7] != 0x0a {
+        return .None
+    }
+    let ihdr_len = std.bytes.load_u32_be(bytes, 8)
+    if ihdr_len != 13 {
+        return .None
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .None
+    }
+    let width = std.bytes.load_u32_be(bytes, 16).to_u64()
+    let height = std.bytes.load_u32_be(bytes, 20).to_u64()
+    if width == 0 || height == 0 {
+        return .None
+    }
+    .Some(Dimensions { width, height })
+}
+
+priv fn set_rgba(mut pixels: [u8], width: u64, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) {
+    let idx = (y * width + x) * 4
+    pixels[idx] = r
+    pixels[idx + 1] = g
+    pixels[idx + 2] = b
+    pixels[idx + 3] = a
+}
+
+priv fn fill_rect(
+    mut pixels: [u8],
+    img_w: u64,
+    img_h: u64,
+    rx: u64,
+    ry: u64,
+    rw: u64,
+    rh: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let x_end = std.num.min(rx + rw, img_w)
+    let y_end = std.num.min(ry + rh, img_h)
+    let x_start = std.num.min(rx, img_w)
+    let y_start = std.num.min(ry, img_h)
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            set_rgba(mut pixels, img_w, x, y, r, g, b, 255)
+        }
+    }
+}
+
+priv fn swatch_color(index: u64) -> (u8, u8, u8) {
+    match index {
+        0 => (230, 237, 243)
+        1 => (250, 204, 21)
+        2 => (56, 189, 248)
+        3 => (74, 222, 128)
+        4 => (192, 132, 252)
+        5 => (248, 113, 113)
+        _ => (99, 102, 241)
+    }
+}
+
+/// Generates a deterministic RGBA test-card image encoded as PNG.
+pub fn generate_demo_png(width: u64, height: u64) -> CapturedImage fails { Error } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        fail .InvalidDimensions { width, height }
+    }
+    let pixel_count = width * height
+    if pixel_count > image.MAX_RASTER_PIXELS {
+        fail .InvalidDimensions { width, height }
+    }
+    let byte_len = pixel_count * 4
+    let pixels: Vec<u8> = Vec.filled<u8>(byte_len, 255)
+    let slice = pixels.items.slice_mut(0, byte_len)
+
+    // Deep slate background with subtle 32 px calibration grid.
+    for y in 0..height {
+        let on_hgrid = (y % 32) == 0
+        for x in 0..width {
+            let on_vgrid = (x % 32) == 0
+            if on_hgrid || on_vgrid {
+                set_rgba(mut slice, width, x, y, 36, 46, 62, 255)
+            } else {
+                set_rgba(mut slice, width, x, y, 18, 21, 28, 255)
+            }
+        }
+    }
+
+    // Top accent bar with a smooth sky-to-indigo horizontal gradient.
+    let bar_h = std.num.max(2, std.num.min(8, height / 16))
+    let denom = std.num.max(1, width - 1)
+    for x in 0..width {
+        let r = (56 + (43 * x) / denom).to_u8()
+        let g = (189 - (87 * x) / denom).to_u8()
+        let b = (248 - (7 * x) / denom).to_u8()
+        for y in 0..bar_h {
+            set_rgba(mut slice, width, x, y, r, g, b, 255)
+        }
+    }
+
+    // Outer frame border.
+    fill_rect(mut slice, width, height, 0, height - 1, width, 1, 71, 85, 105)
+    fill_rect(mut slice, width, height, 0, 0, 1, height, 71, 85, 105)
+    fill_rect(mut slice, width, height, width - 1, 0, 1, height, 71, 85, 105)
+
+    // Corner brackets when large enough to be legible.
+    if width >= 24 && height >= 24 {
+        let arm = std.num.min(20, std.num.min(width, height) / 5)
+        let thick = std.num.max(2, std.num.min(3, arm / 6))
+        let inset = std.num.max(4, std.num.min(10, arm / 2))
+        // Top-left
+        fill_rect(mut slice, width, height, inset, inset, arm, thick, 56, 189, 248)
+        fill_rect(mut slice, width, height, inset, inset, thick, arm, 56, 189, 248)
+        // Top-right
+        fill_rect(mut slice, width, height, width - inset - arm, inset, arm, thick, 56, 189, 248)
+        fill_rect(mut slice, width, height, width - inset - thick, inset, thick, arm, 56, 189, 248)
+        // Bottom-left
+        fill_rect(mut slice, width, height, inset, height - inset - thick, arm, thick, 56, 189, 248)
+        fill_rect(mut slice, width, height, inset, height - inset - arm, thick, arm, 56, 189, 248)
+        // Bottom-right
+        fill_rect(mut slice, width, height, width - inset - arm, height - inset - thick, arm, thick, 56, 189, 248)
+        fill_rect(mut slice, width, height, width - inset - thick, height - inset - arm, thick, arm, 56, 189, 248)
+    }
+
+    // Center calibration swatches and crosshair.
+    let cx = width / 2
+    let cy = height / 2
+    if width >= 56 && height >= 36 {
+        let band_w = (width * 3) / 5
+        let band_h = std.num.max(6, height / 6)
+        let bx = (width - band_w) / 2
+        let by = cy - band_h / 2
+        fill_rect(mut slice, width, height, bx - 2, by - 2, band_w + 4, band_h + 4, 42, 51, 66)
+        let count: u64 = 7
+        for i in 0..count {
+            let sx = bx + (i * band_w) / count
+            let ex = bx + ((i + 1) * band_w) / count
+            let (r, g, b) = swatch_color(i)
+            fill_rect(mut slice, width, height, sx, by, ex - sx, band_h, r, g, b)
+        }
+    }
+    let ch_len = std.num.min(18, std.num.min(width, height) / 4)
+    if ch_len >= 2 {
+        fill_rect(mut slice, width, height, cx - ch_len, cy, ch_len * 2 + 1, 1, 248, 250, 252)
+        fill_rect(mut slice, width, height, cx, cy - ch_len, 1, ch_len * 2 + 1, 248, 250, 252)
+    }
+
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels }
+    let png_bytes = image.png_encode(img) catch {
+        err => fail .EncodeFailed { detail: "$err" }
+    }
+    CapturedImage { width, height, png_bytes }
+}
+
+priv fn build_capture_command(
+    target_os: std.os.Os,
+    wayland_display: str,
+    x11_display: str,
+    r#region: Option<Rect>,
+    out_path: str,
+) -> (str, Vec<str>) fails { Error } {
+    if r#region is .Some(r) {
+        if r.width == 0 || r.height == 0 {
+            fail .InvalidDimensions { width: r.width, height: r.height }
+        }
+    }
+    match target_os {
+        .Linux => {
+            if !wayland_display.trim().is_empty() {
+                let args: Vec<str> = match r#region {
+                    .Some(r) => ["-g", format_grim_geometry(r), out_path.clone()]
+                    .None => [out_path.clone()]
+                }
+                ("grim", args)
+            } else if !x11_display.trim().is_empty() {
+                let args: Vec<str> = match r#region {
+                    .Some(r) => [
+                        "-window",
+                        "root",
+                        "-crop",
+                        "${r.width}x${r.height}+${r.x}+${r.y}",
+                        "+repage",
+                        out_path.clone(),
+                    ]
+                    .None => ["-window", "root", out_path.clone()]
+                }
+                ("import", args)
+            } else {
+                fail .UnsupportedPlatform { os: .Linux }
+            }
+        }
+        .MacOs => {
+            let args: Vec<str> = match r#region {
+                .Some(r) => ["-x", "-R", "${r.x},${r.y},${r.width},${r.height}", out_path.clone()]
+                .None => ["-x", out_path.clone()]
+            }
+            ("screencapture", args)
+        }
+        .Windows => fail .UnsupportedPlatform { os: .Windows }
+        .Wasm => fail .UnsupportedPlatform { os: .Wasm }
+    }
+}
+
+priv fn pick_temp_png_path(dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let seed = std.sys.Fs.temp_seed("capture")
+    let pid = seed.0
+    let nonce = seed.1
+    for i in 0..1000u64 {
+        let candidate = std.path.join(dir, ".sharex-lite-capture-${pid}-${nonce}-$i.png")
+        let exists = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { kind, path } => fail .Io { path, detail: "$kind" }
+        }
+        if !exists {
+            return candidate
+        }
+    }
+    fail .Io { path: dir.clone(), detail: "could not allocate temporary capture file" }
+}
+
+priv fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Captures the full screen or `r#region` using the platform native grabber and returns PNG bytes.
+pub fn capture_screen_to_png(
+    r#region: Option<Rect>,
+    temp_dir: str,
+) -> CapturedImage needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let base_dir = if temp_dir.trim().is_empty() {
+        std.sys.Env.var("TMPDIR") ?? "/tmp"
+    } else {
+        temp_dir.trim()
+    }
+    std.sys.Fs.make_dir_all(base_dir) catch {
+        std.sys.IoError { kind, path } => fail .Io { path, detail: "$kind" }
+    }
+    let tmp_path = pick_temp_png_path(base_dir)?
+    defer {
+        let _ = cleanup_temp_file(tmp_path)
+    }
+
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let x11 = std.sys.Env.var("DISPLAY") ?? ""
+    let (program, args) = build_capture_command(std.os.target(), wayland, x11, r#region, tmp_path)?
+
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            fail .CommandFailed { program: path, detail: "$kind" }
+        }
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.trim().is_empty() {
+                "exit ${output.status}"
+            } else {
+                output.stderr.trim()
+            }
+            fail .CommandFailed { program, detail }
+        }
+    }
+
+    let png_bytes = std.sys.Fs.read(tmp_path) catch {
+        std.sys.IoError { kind, path } => fail .Io { path, detail: "$kind" }
+    }
+    let .Some(dims) = png_dimensions(png_bytes) else {
+        fail .InvalidPng { detail: "captured output is not a valid PNG image" }
+    }
+    CapturedImage { width: dims.width, height: dims.height, png_bytes }
 }

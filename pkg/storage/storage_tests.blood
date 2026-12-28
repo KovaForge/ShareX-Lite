@@ -1,5 +1,89 @@
 namespace storage
 
-test "scaffold_smoke" {
-    assert(placeholder())
+test "format_filename_expands_all_tokens" {
+    let ts = Timestamp {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    }
+    let name = format_filename("ShareX_%pn_%y-%mo-%d_%h-%mi-%s_%%", ts, "Editor", "png")
+    assert name == "ShareX_Editor_2026-04-09_07-05-03_%.png"
+    let no_ext = format_filename("%y%mo%d", ts, "", "")
+    assert no_ext == "20260409"
+}
+
+test "format_filename_sanitizes_traversal_and_control_chars" {
+    let ts = Timestamp {
+        year: 2026,
+        month: 12,
+        day: 29,
+        hour: 10,
+        minute: 20,
+        second: 30,
+    }
+    let hazard = format_filename("../../etc/passwd_%pn_%y", ts, "../win\\app", "../.p/ng")
+    assert !hazard.contains("/")
+    assert !hazard.contains("\\")
+    assert !hazard.contains("..")
+    assert hazard.ends_with(".png")
+
+    let empty_name = format_filename("...", ts, "", "")
+    assert empty_name == "capture"
+}
+
+test "now_timestamp_reads_fixed_clock" {
+    provide { std.sys.Clock.Fixed } {
+        let ts = now_timestamp()
+        assert ts.year == 1970
+        assert ts.month == 1
+        assert ts.day == 1
+        assert ts.hour == 0
+        assert ts.minute == 0
+        assert ts.second == 0
+    }
+}
+
+test "unique_path_appends_collision_suffixes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-storage-uniq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p0 = unique_path(dir.path(), "shot", "png")?
+        assert p0.ends_with("shot.png")
+        std.sys.write_text(p0, "one")?
+
+        let p1 = unique_path(dir.path(), "shot", "png")?
+        assert p1.ends_with("shot_1.png")
+        std.sys.write_text(p1, "two")?
+
+        let p2 = unique_path(dir.path(), "shot", "png")?
+        assert p2.ends_with("shot_2.png")
+    }
+}
+
+test "save_bytes_atomic_creates_dir_and_avoids_overwrite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-storage-atomic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out_dir = dir.join("nested/captures")?
+        let first_data: Vec<u8> = b"first-image"
+        let second_data: Vec<u8> = b"second-image"
+
+        let p0 = save_bytes_atomic(out_dir, "capture", "png", first_data.view_of())?
+        let p1 = save_bytes_atomic(out_dir, "capture", "png", second_data.view_of())?
+
+        assert p0.ends_with("capture.png")
+        assert p1.ends_with("capture_1.png")
+        assert p0 != p1
+
+        let read0 = std.sys.Fs.read(p0)?
+        let read1 = std.sys.Fs.read(p1)?
+        assert read0 == first_data
+        assert read1 == second_data
+
+        let entries = std.sys.Fs.list(out_dir)?
+        assert entries.len() == 2
+    }
 }

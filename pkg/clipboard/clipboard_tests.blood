@@ -1,5 +1,74 @@
 namespace clipboard
 
-test "scaffold_smoke" {
-    assert(placeholder())
+test "detect_backend_routes_all_targets" {
+    assert detect_backend(.Linux, "wayland-0", ":0") == .Wayland
+    assert detect_backend(.Linux, "   ", ":0") == .X11
+    assert detect_backend(.Linux, "", "") == .Unsupported
+    assert detect_backend(.MacOs, "", "") == .MacOs
+    assert detect_backend(.Windows, "", "") == .Windows
+    assert detect_backend(.Wasm, "wayland-0", ":0") == .Unsupported
+}
+
+test "plan_copy_text_per_backend" {
+    let wl = plan_copy_text(.Wayland, "hello world")?
+    assert wl.program == "wl-copy"
+    assert wl.args.len() == 2
+    assert wl.args[0] == "--"
+    assert wl.args[1] == "hello world"
+
+    let x11 = plan_copy_text(.X11, "hello")?
+    assert x11.program == "sh"
+    assert x11.args[1].contains("xclip")
+    assert x11.args[3] == "hello"
+
+    let mac = plan_copy_text(.MacOs, "hello")?
+    assert mac.program == "sh"
+    assert mac.args[1].contains("pbcopy")
+    assert mac.args[3] == "hello"
+
+    let win = plan_copy_text(.Windows, "hello")?
+    assert win.program == "powershell"
+    assert win.args[3].contains("Set-Clipboard")
+    assert win.args[4] == "hello"
+
+    assert (try plan_copy_text(.Unsupported, "hello")) is .Err(.UnsupportedBackend)
+}
+
+test "plan_copy_png_file_per_backend" {
+    let wl = plan_copy_png_file(.Wayland, "/tmp/shot.png")?
+    assert wl.program == "sh"
+    assert wl.args[1].contains("wl-copy --type image/png")
+    assert wl.args[3] == "/tmp/shot.png"
+
+    let x11 = plan_copy_png_file(.X11, "/tmp/shot.png")?
+    assert x11.program == "xclip"
+    assert x11.args.contains("image/png")
+    assert x11.args[x11.args.len() - 1] == "/tmp/shot.png"
+
+    let mac = plan_copy_png_file(.MacOs, "/tmp/shot.png")?
+    assert mac.program == "osascript"
+    assert mac.args[mac.args.len() - 1] == "/tmp/shot.png"
+
+    let win = plan_copy_png_file(.Windows, "C:\\shot.png")?
+    assert win.program == "powershell"
+    assert win.args[3].contains("SetImage")
+    assert win.args[4] == "C:\\shot.png"
+
+    assert (try plan_copy_png_file(.Wayland, "   ")) is .Err(.EmptyPath)
+    assert (try plan_copy_png_file(.Unsupported, "/tmp/shot.png")) is .Err(.UnsupportedBackend)
+}
+
+test "plan_copy_file_path_rejects_empty" {
+    assert (try plan_copy_file_path(.Wayland, "")) is .Err(.EmptyPath)
+    assert (try plan_copy_file_path(.X11, "  \t ")) is .Err(.EmptyPath)
+    let ok = plan_copy_file_path(.Wayland, "/tmp/a.png")?
+    assert ok.program == "wl-copy"
+    assert ok.args[1] == "/tmp/a.png"
+}
+
+test "copy_png_file_checks_missing_file_before_exec" {
+    provide { std.sys.Env.Empty, std.sys.Fs.Empty, std.sys.Process.Test } {
+        let res = try copy_png_file("/nonexistent/shot.png")
+        assert res is .Err(.FileNotFound { .. })
+    }
 }

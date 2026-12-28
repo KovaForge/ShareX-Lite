@@ -1,5 +1,290 @@
 namespace history
 
-pub fn placeholder() -> bool {
-    true
+/// Kind of capture recorded in the history database.
+@derive(Copy, std.Eq, std.Show)
+pub enum CaptureKind {
+    Region
+    Scrolling
+    VideoGif
+    VideoMp4
+}
+
+/// Stored capture history row.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub id: i64
+    pub created_at: i64
+    pub kind: CaptureKind
+    pub file_path: str
+    pub width: u64
+    pub height: u64
+    pub byte_size: u64
+    pub remote_url: str
+    pub favorite: bool
+}
+
+/// Payload inserted to create a new history row.
+@derive(std.Eq, std.Show)
+pub struct NewEntry {
+    pub created_at: i64
+    pub kind: CaptureKind
+    pub file_path: str
+    pub width: u64
+    pub height: u64
+    pub byte_size: u64
+    pub remote_url: str
+}
+
+/// Recoverable errors raised by history storage operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Io { path: str, detail: str }
+    Database { detail: str }
+    InvalidArgument { detail: str }
+}
+
+/// Returns a human-readable message describing a history error.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .Io { path, detail } => "history I/O error at '$path': $detail"
+        .Database { detail } => "history database error: $detail"
+        .InvalidArgument { detail } => "invalid history argument: $detail"
+    }
+}
+
+/// Serializes a `CaptureKind` to its stable database string representation.
+pub fn kind_to_str(k: CaptureKind) -> str {
+    match k {
+        .Region => "region"
+        .Scrolling => "scrolling"
+        .VideoGif => "video_gif"
+        .VideoMp4 => "video_mp4"
+    }
+}
+
+/// Parses a `CaptureKind` from its database string representation.
+pub fn kind_from_str(s: str) -> Option<CaptureKind> {
+    match s {
+        "region" => .Some(.Region)
+        "scrolling" => .Some(.Scrolling)
+        "video_gif" => .Some(.VideoGif)
+        "video_mp4" => .Some(.VideoMp4)
+        _ => .None
+    }
+}
+
+priv fn db_err(e: bsqlite.Error) -> Error {
+    .Database { detail: bsqlite.error_text(e) }
+}
+
+priv fn open_writer(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument { detail: "database path must not be empty" }
+    }
+    bsqlite.Database.open_rw(trimmed) catch {
+        e => fail db_err(e)
+    }
+}
+
+/// Creates the history schema and index at `db_path` if they do not exist.
+pub fn init(db_path: str) needs { std.sys.Fs } fails { Error } {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument { detail: "database path must not be empty" }
+    }
+    let parent_opt: Option<str> = (try std.path.parent(trimmed)).ok()
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail .Io { path: err_path, detail: "$kind" }
+            }
+        }
+    }
+    let db = open_writer(trimmed)?
+    let schema = "CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, kind TEXT NOT NULL, file_path TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, byte_size INTEGER NOT NULL, remote_url TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0)"
+    let res1: Result<bsqlite.Outcome, bsqlite.Error> = try db.exec(schema)
+    if res1 is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail db_err(e)
+    }
+    let idx = "CREATE INDEX IF NOT EXISTS idx_history_created_at ON history (created_at DESC, id DESC)"
+    let res2: Result<bsqlite.Outcome, bsqlite.Error> = try db.exec(idx)
+    bsqlite.Database.close(move db)
+    if res2 is .Err(e) {
+        fail db_err(e)
+    }
+}
+
+/// Inserts a new history entry and returns its assigned row id.
+pub fn add(db_path: str, entry: NewEntry) -> i64 needs { std.sys.Fs } fails { Error } {
+    let db = open_writer(db_path)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(entry.created_at),
+        bsqlite.OwnedVal.text(kind_to_str(entry.kind)),
+        bsqlite.OwnedVal.text(entry.file_path),
+        bsqlite.OwnedVal.Int(entry.width.to_i64()),
+        bsqlite.OwnedVal.Int(entry.height.to_i64()),
+        bsqlite.OwnedVal.Int(entry.byte_size.to_i64()),
+        bsqlite.OwnedVal.text(entry.remote_url),
+        bsqlite.OwnedVal.Int(0),
+    ]
+    let res = try db.exec_params(
+        "INSERT INTO history (created_at, kind, file_path, width, height, byte_size, remote_url, favorite) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )
+    let id = db.last_insert_rowid()
+    bsqlite.Database.close(move db)
+    if res is .Err(e) {
+        fail db_err(e)
+    }
+    id
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rows.cell(row, col) is .Some(v) {
+        v.as_i64() ?? 0
+    } else {
+        0
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rows.cell(row, col) is .Some(v) {
+        v.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn decode_rows(rows: bsqlite.RowSet) -> Vec<Entry> fails { Error } {
+    let out: Vec<Entry> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let kind_raw = cell_str(rows, i, 2)
+        let kind = match kind_from_str(kind_raw) {
+            .Some(k) => k
+            .None => fail .Database { detail: "unknown capture kind '$kind_raw'" }
+        }
+        let w = cell_i64(rows, i, 4)
+        let h = cell_i64(rows, i, 5)
+        let sz = cell_i64(rows, i, 6)
+        out.push(Entry {
+            id: cell_i64(rows, i, 0),
+            created_at: cell_i64(rows, i, 1),
+            kind,
+            file_path: cell_str(rows, i, 3),
+            width: if w < 0 { 0 } else { w.to_u64() },
+            height: if h < 0 { 0 } else { h.to_u64() },
+            byte_size: if sz < 0 { 0 } else { sz.to_u64() },
+            remote_url: cell_str(rows, i, 7),
+            favorite: cell_i64(rows, i, 8) != 0,
+        })
+    }
+    out
+}
+
+/// Lists up to `limit` history entries, newest first.
+pub fn list(db_path: str, limit: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    if limit == 0 {
+        return []
+    }
+    let db = open_writer(db_path)?
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let res = try db.query_params(
+        "SELECT id, created_at, kind, file_path, width, height, byte_size, remote_url, favorite FROM history ORDER BY created_at DESC, id DESC LIMIT ?",
+        params.view_of(),
+    )
+    bsqlite.Database.close(move db)
+    let rows = match res {
+        .Ok(r) => r
+        .Err(e) => fail db_err(e)
+    }
+    decode_rows(rows)?
+}
+
+priv fn escape_like_pattern(query: str) -> str {
+    let bytes: [u8] = query
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_byte('%')
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '%' || b == '_' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('%')
+    out.to_str() ?? "%%"
+}
+
+/// Searches history entries by substring on `file_path`/`remote_url` and optional `kind_filter`.
+pub fn search(
+    db_path: str,
+    query: str,
+    kind_filter: Option<CaptureKind>,
+    limit: u64,
+) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    if limit == 0 {
+        return []
+    }
+    let trimmed = query.trim()
+    let has_query = !trimmed.is_empty()
+    let db = open_writer(db_path)?
+    let sql: str = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    if has_query {
+        let pat = escape_like_pattern(trimmed)
+        if kind_filter is .Some(k) {
+            sql = "SELECT id, created_at, kind, file_path, width, height, byte_size, remote_url, favorite FROM history WHERE kind = ? AND (LOWER(file_path) LIKE LOWER(?) ESCAPE '\\' OR LOWER(remote_url) LIKE LOWER(?) ESCAPE '\\') ORDER BY created_at DESC, id DESC LIMIT ?"
+            params.push(bsqlite.OwnedVal.text(kind_to_str(k)))
+            params.push(bsqlite.OwnedVal.text(pat))
+            params.push(bsqlite.OwnedVal.text(pat))
+            params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+        } else {
+            sql = "SELECT id, created_at, kind, file_path, width, height, byte_size, remote_url, favorite FROM history WHERE (LOWER(file_path) LIKE LOWER(?) ESCAPE '\\' OR LOWER(remote_url) LIKE LOWER(?) ESCAPE '\\') ORDER BY created_at DESC, id DESC LIMIT ?"
+            params.push(bsqlite.OwnedVal.text(pat))
+            params.push(bsqlite.OwnedVal.text(pat))
+            params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+        }
+    } else if kind_filter is .Some(k) {
+        sql = "SELECT id, created_at, kind, file_path, width, height, byte_size, remote_url, favorite FROM history WHERE kind = ? ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.push(bsqlite.OwnedVal.text(kind_to_str(k)))
+        params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+    } else {
+        sql = "SELECT id, created_at, kind, file_path, width, height, byte_size, remote_url, favorite FROM history ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+    }
+    let res = try db.query_params(sql, params.view_of())
+    bsqlite.Database.close(move db)
+    let rows = match res {
+        .Ok(r) => r
+        .Err(e) => fail db_err(e)
+    }
+    decode_rows(rows)?
+}
+
+/// Deletes the history entry matching `id` and returns `true` when a row was removed.
+pub fn delete(db_path: str, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let db = open_writer(db_path)?
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let res = try db.exec_params("DELETE FROM history WHERE id = ?", params.view_of())
+    let changed = db.changes()
+    bsqlite.Database.close(move db)
+    if res is .Err(e) {
+        fail db_err(e)
+    }
+    changed > 0
+}
+
+/// Returns the total number of entries in the history database.
+pub fn count(db_path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = open_writer(db_path)?
+    let res = try db.query("SELECT COUNT(*) FROM history")
+    bsqlite.Database.close(move db)
+    let rows = match res {
+        .Ok(r) => r
+        .Err(e) => fail db_err(e)
+    }
+    let n = cell_i64(rows, 0, 0)
+    if n < 0 { 0 } else { n.to_u64() }
 }

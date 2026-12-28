@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google Képek"
   OCROptions_Google_Search: "Google Keresés"
-  OCROptions_Google_Translate: "Google Fordító"
+  OCROptions_Google_Translate: "Szöveg megnyitása itt: Google Fordító"
   OCRViewModel_New_service_name: "Név"
   OCRWindow_Close: "Bezárás"
   OCRWindow_Close_after_opening: "Bezárás megnyitás után"

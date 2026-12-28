@@ -455,10 +455,14 @@ impl AppStore {
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
-            let app: ApplicationConfig =
+            let mut app: ApplicationConfig =
                 sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None);
-            let hk: HotkeysConfig =
+            sharex_core::settings::compat::upgrade_ocr_service_links(&mut app.default_task_settings);
+            let mut hk: HotkeysConfig =
                 sharex_core::settings::load(&dir.join("HotkeysConfig.json"), None);
+            for h in &mut hk.hotkeys {
+                sharex_core::settings::compat::upgrade_ocr_service_links(&mut h.task_settings);
+            }
             (app, hk)
         } else {
             (ApplicationConfig::default(), HotkeysConfig::default())
@@ -5368,7 +5372,10 @@ impl AppStore {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None)
+        let mut cfg: ApplicationConfig =
+            sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None);
+        sharex_core::settings::compat::upgrade_ocr_service_links(&mut cfg.default_task_settings);
+        cfg
     }
 }
 

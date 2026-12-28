@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google 图片"
   OCROptions_Google_Search: "Google 搜索"
-  OCROptions_Google_Translate: "Google 翻译"
+  OCROptions_Google_Translate: "打开文本于：Google 翻译"
   OCRViewModel_New_service_name: "名称"
   OCRWindow_Close: "关闭"
   OCRWindow_Close_after_opening: "打开后关闭"

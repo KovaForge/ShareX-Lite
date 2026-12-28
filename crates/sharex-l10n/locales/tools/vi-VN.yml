@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google Hình ảnh"
   OCROptions_Google_Search: "Google Tìm kiếm"
-  OCROptions_Google_Translate: "Google Dịch"
+  OCROptions_Google_Translate: "Mở văn bản trong: Google Dịch"
   OCRViewModel_New_service_name: "Tên"
   OCRWindow_Close: "Đóng"
   OCRWindow_Close_after_opening: "Đóng sau khi mở"

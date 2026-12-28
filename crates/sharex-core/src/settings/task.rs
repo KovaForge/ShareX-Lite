@@ -1240,11 +1240,14 @@ pub struct OcrOptions {
 }
 
 impl OcrOptions {
+    /// Default URL for the Google Translate OCR service link.
+    pub const GOOGLE_TRANSLATE_URL: &str = "https://translate.google.com/?sl=auto&tl=en&text={0}&op=translate";
+
     /// `OCROptions.DefaultServiceLinks`, named in the current language.
     pub fn default_service_links() -> Vec<OcrServiceLink> {
         use sharex_l10n::{tools as t, tr};
         vec![
-            OcrServiceLink::new(tr(t::OCROptions_Google_Translate), "https://translate.google.com/?sl=auto&tl=en&text={0}&op=translate"),
+            OcrServiceLink::new(tr(t::OCROptions_Google_Translate), Self::GOOGLE_TRANSLATE_URL),
             OcrServiceLink::new(tr(t::OCROptions_Google_Search), "https://www.google.com/search?q={0}"),
             OcrServiceLink::new(tr(t::OCROptions_Google_Images), "https://www.google.com/search?q={0}&tbm=isch"),
             OcrServiceLink::new(tr(t::OCROptions_Bing), "https://www.bing.com/search?q={0}"),
@@ -2314,6 +2317,7 @@ mod image_capture_tools_tests {
         let defaults = OcrOptions::default();
         assert!(defaults.separate_paragraphs && !defaults.single_line && !defaults.silent);
         assert_eq!(defaults.service_links.len(), 6);
+        assert_eq!(defaults.service_links[0].name, "Open text in: Google Translate");
         assert_eq!(defaults.service_links[1].url, "https://www.google.com/search?q={0}");
 
         let json = r#"{"OCROptions":{"SingleLine":true,"Silent":true,"ServiceLinks":[{"Name":"Mine","Url":"https://example.com/?q={0}"}],"SelectedServiceLink":0,"WindowState":{"Location":"10, 20","Size":"900, 600","IsMaximized":true},"ResultPanelWidth":380.0}}"#;

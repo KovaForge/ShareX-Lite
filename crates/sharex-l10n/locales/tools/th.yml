@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google รูปภาพ"
   OCROptions_Google_Search: "Google ค้นหา"
-  OCROptions_Google_Translate: "Google แปลภาษา"
+  OCROptions_Google_Translate: "เปิดข้อความใน: Google แปลภาษา"
   OCRViewModel_New_service_name: "ชื่อ"
   OCRWindow_Close: "ปิด"
   OCRWindow_Close_after_opening: "ปิด หลัง กำลังเปิด"

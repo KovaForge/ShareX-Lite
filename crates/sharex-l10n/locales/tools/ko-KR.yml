@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google 이미지"
   OCROptions_Google_Search: "Google 검색"
-  OCROptions_Google_Translate: "Google 번역"
+  OCROptions_Google_Translate: "다음에서 텍스트 열기: Google 번역"
   OCRViewModel_New_service_name: "이름"
   OCRWindow_Close: "닫기"
   OCRWindow_Close_after_opening: "연 후 닫기"

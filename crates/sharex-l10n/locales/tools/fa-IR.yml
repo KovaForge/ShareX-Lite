@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "تصاویر Google"
   OCROptions_Google_Search: "جستجوی Google"
-  OCROptions_Google_Translate: "مترجم Google"
+  OCROptions_Google_Translate: "باز کردن متن در: مترجم Google"
   OCRViewModel_New_service_name: "نام"
   OCRWindow_Close: "بستن"
   OCRWindow_Close_after_opening: "بستن پس از باز کردن"

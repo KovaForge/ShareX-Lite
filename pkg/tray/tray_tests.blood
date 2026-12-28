@@ -1,0 +1,95 @@
+namespace tray
+
+test "idle menu order and empty submenu" {
+    let t = Tray.new(3)
+    let m = t.menu()
+    assert t.state() is .Idle && t.icon() is .Normal
+    assert t.tooltip(0) == "ShareX-Lite"
+    assert m.items.len() == 6 && m.recent.is_empty()
+    assert m.items[0].label == "Region Capture" && m.items[0].enabled
+    assert m.items[1].label == "Scrolling Capture" && m.items[1].enabled
+    assert m.items[2].label == "Start Recording" && m.items[2].enabled
+    assert m.items[3].label == "Recent Captures" && !m.items[3].enabled
+    assert m.items[4].label == "Open ShareX-Lite" && m.items[5].label == "Quit"
+    assert t.dispatch(.Quit,0) is .Run { action: .Quit }
+}
+
+test "capture disables competing jobs and accepts matching completion" {
+    let t = Tray.new(3)
+    for action in [Action.RegionCapture, Action.ScrollingCapture] {
+        assert t.dispatch(action,0) is .Run { action: _ }
+        assert t.state() is .Capturing && t.icon() is .Camera
+        let m = t.menu()
+        assert !m.items[0].enabled && !m.items[1].enabled && !m.items[2].enabled
+        assert m.items[4].enabled && !m.items[5].enabled
+        assert !t.begin_upload() && !t.finish(.Uploading,1)
+        assert t.dispatch(.StartRecording,1) is .Ignored
+        assert t.dispatch(.Quit,1) is .Ignored
+        assert t.finish(.Capturing,2) && t.state() is .Idle
+    }
+}
+
+test "recording toggles and holds elapsed time after stop" {
+    let t = Tray.new(3)
+    let idle = t.menu()
+    assert t.dispatch(idle.items[2].action,10) is .Run { action: .StartRecording }
+    assert t.dispatch(idle.items[2].action,12) is .Ignored
+    assert t.elapsed(8) == 0 && t.elapsed(3671) == 3661
+    assert t.tooltip(3671) == "ShareX-Lite: Recording 01:01:01"
+    let active = t.menu()
+    assert active.items[2].label == "Stop Recording" && active.items[2].enabled
+    assert !active.items[0].enabled && !active.items[1].enabled
+    assert t.dispatch(active.items[2].action,3672) is .Run { action: .StopRecording }
+    assert t.state() is .Idle && t.elapsed(4000) == 3662
+    assert t.dispatch(.StopRecording,4000) is .Ignored
+    assert t.dispatch(.StartRecording,4010) is .Run { action: .StartRecording }
+    assert t.elapsed(4011) == 1
+}
+
+test "upload blocks new jobs and allows window" {
+    let t = Tray.new(0)
+    assert t.begin_upload() && !t.begin_upload()
+    assert t.tooltip(2) == "ShareX-Lite: Uploading" && t.icon() is .Upload
+    assert t.dispatch(.RegionCapture,2) is .Ignored
+    assert t.dispatch(.OpenWindow,2) is .Run { action: .OpenWindow }
+    assert !t.menu().items[2].enabled
+    assert t.finish(.Uploading,5) && t.state() is .Idle
+}
+
+test "recent paths are capped deduplicated and stable across menu changes" {
+    let t = Tray.new(2)
+    t.remember("captures/a.png")
+    t.remember("captures\\b.gif")
+    let old = t.menu()
+    assert old.items[3].enabled && old.recent.len() == 2
+    assert old.recent[0].label == "b.gif" && old.recent[1].label == "a.png"
+    t.remember("captures/a.png")
+    assert t.menu().recent[0].label == "a.png"
+    t.remember("captures/c.mp4")
+    let m = t.menu()
+    assert m.recent.len() == 2 && m.recent[0].label == "c.mp4" && m.recent[1].label == "a.png"
+    assert t.dispatch(old.recent[0].action,0) is .Ignored
+    assert t.dispatch(old.recent[1].action,0) is .Run { action: .OpenRecent { path: "captures/a.png" } }
+    let disabled = Tray.new(0)
+    disabled.remember("x.png")
+    assert disabled.menu().recent.is_empty()
+}
+
+test "platform descriptors track recording" {
+    let t = Tray.new(1)
+    assert macos(t,0).template_image
+    let _ = t.dispatch(.StartRecording,1)
+    let l = linux(t,61)
+    let w = windows(t,61)
+    let m = macos(t,61)
+    assert l.id == "sharex-lite" && l.category == "ApplicationStatus" && l.status == "Active"
+    assert l.icon_name == "sharex-lite-recording" && l.tooltip == "ShareX-Lite: Recording 00:01:00"
+    assert w.flags == 7 && w.callback == 0x8001 && w.icon is .Record && w.tip == l.tooltip
+    assert m.image_name == l.icon_name && !m.template_image && m.tooltip == l.tooltip
+}
+
+test "notification arguments preserve spaces and escape markup" {
+    let args = notify_send("--example", "a & <b>.png")
+    assert args.len() == 6 && args[0] == "notify-send"
+    assert args[3] == "--" && args[4] == "--example" && args[5] == "a &amp; &lt;b&gt;.png"
+}

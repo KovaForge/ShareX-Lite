@@ -1,0 +1,300 @@
+namespace annotations
+
+pub struct ImageBuffer {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255
+}
+
+@derive(Copy)
+pub enum Tool {
+    Rect, Ellipse, Line, Arrow, Highlight, Blur, Pixelate, StepNumber
+}
+
+// Boxes are half-open. Line and arrow use signed width/height as endpoint deltas.
+// For badges the shorter side sets the diameter. Use at least 11px for one digit.
+@derive(Copy)
+pub struct Annotation {
+    pub tool: Tool
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub color: Color = Color { r: 230, g: 30, b: 30 }
+    pub filled: bool = false
+    pub stroke: u8 = 1
+    // Blur radius or mosaic block size.
+    pub size: u8 = 8
+    pub number: u32 = 1
+}
+
+priv enum Edit {
+    Add { item: Annotation }
+    Move { i: u64, old: Annotation, item: Annotation }
+    Clear { items: Vec<Annotation> }
+}
+
+pub struct AnnotationDoc {
+    priv items: Vec<Annotation> = []
+    priv past: Vec<Edit> = []
+    priv future: Vec<Edit> = []
+}
+
+pub fn AnnotationDoc.new() -> AnnotationDoc { AnnotationDoc {} }
+
+pub fn AnnotationDoc.add(mut doc: AnnotationDoc, item: Annotation) {
+    doc.future.clear()
+    doc.past.push(.Add(item))
+    doc.items.push(item)
+}
+
+pub fn AnnotationDoc.clear(mut doc: AnnotationDoc) {
+    if doc.items.is_empty() { return }
+    doc.future.clear()
+    doc.past.push(.Clear(std.mem.take(mut doc.items)))
+}
+
+pub fn AnnotationDoc.move_by(mut doc: AnnotationDoc, index: u64, dx: i32, dy: i32) -> bool {
+    let .Some(old) = doc.items.get_cloned(index) else { return false }
+    let x = old.x.to_i64() + dx.to_i64()
+    let y = old.y.to_i64() + dy.to_i64()
+    if x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647 { return false }
+    let item = old
+    item.x = x.to_i32()
+    item.y = y.to_i32()
+    doc.future.clear()
+    doc.past.push(.Move { i: index, old: old, item: item })
+    doc.items[index] = item
+    true
+}
+
+pub fn AnnotationDoc.undo(mut doc: AnnotationDoc) -> bool {
+    let edit = doc.past.pop() ?? return false
+    match move edit {
+        .Add { item } => {
+            let _ = doc.items.pop() ?? return false
+            doc.future.push(.Add(item))
+        },
+        .Move { i, old, item } => {
+            doc.items[i] = old
+            doc.future.push(.Move { i: i, old: old, item: item })
+        },
+        .Clear { items } => {
+            doc.items = move items
+            doc.future.push(.Clear([]))
+        },
+    }
+    true
+}
+
+pub fn AnnotationDoc.redo(mut doc: AnnotationDoc) -> bool {
+    let edit = doc.future.pop() ?? return false
+    match move edit {
+        .Add { item } => {
+            doc.items.push(item)
+            doc.past.push(.Add(item))
+        },
+        .Move { i, old, item } => {
+            doc.items[i] = item
+            doc.past.push(.Move { i: i, old: old, item: item })
+        },
+        .Clear { items: _ } => { doc.past.push(.Clear(std.mem.take(mut doc.items))) },
+    }
+    true
+}
+
+priv fn line_hit(a: Annotation, x: f64, y: f64) -> bool {
+    let w = a.width.to_f64()
+    let h = a.height.to_f64()
+    // Compare squared distances in segment coordinates, including both endpoints.
+    let length2 = w*w + h*h
+    let along = x*w + y*h
+    if length2 == 0.0 || along < 0.0 || along > length2 { return false }
+    let side = x*h - y*w
+    let radius = std.num.max(a.stroke, 1).to_f64() / 2.0
+    if side*side <= radius*radius*length2 { return true }
+    let back = length2 - along
+    let head = 8.0 + radius
+    a.tool is .Arrow && back*back <= head*head*length2 && side*side <= back*back / 4.0
+}
+
+priv fn ellipse(x: f64, y: f64, w: f64, h: f64) -> bool {
+    if w <= 0.0 || h <= 0.0 { return false }
+    x*x/(w*w) + y*y/(h*h) <= 1.0
+}
+
+priv fn covers(a: Annotation, x: i64, y: i64) -> bool {
+    let w = a.width.to_i64()
+    let h = a.height.to_i64()
+    if a.tool is .Line || a.tool is .Arrow { return line_hit(a, x.to_f64(), y.to_f64()) }
+    if x < 0 || y < 0 || x >= w || y >= h { return false }
+    let s = std.num.max(a.stroke, 1).to_i64()
+    if a.tool is .Rect { return a.filled || x < s || y < s || x >= w-s || y >= h-s }
+    let dx = (2*x + 1 - w).to_f64()
+    let dy = (2*y + 1 - h).to_f64()
+    if a.tool is .StepNumber {
+        let d = std.num.min(w,h).to_f64()
+        return ellipse(dx,dy,d,d)
+    }
+    if a.tool is .Ellipse {
+        return ellipse(dx,dy,w.to_f64(),h.to_f64()) &&
+            (a.filled || !ellipse(dx,dy,(w-2*s).to_f64(),(h-2*s).to_f64()))
+    }
+    true
+}
+
+pub fn AnnotationDoc.hit_test(doc: AnnotationDoc, x: i32, y: i32) -> Option<u64> {
+    let i = doc.items.len()
+    while i > 0 {
+        i -= 1
+        let a = doc.items[i]
+        if covers(a, x.to_i64() - a.x.to_i64(), y.to_i64() - a.y.to_i64()) { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Bounds { left: u64, top: u64, right: u64, bottom: u64 }
+
+priv fn bounds(a: Annotation, image: ImageBuffer) -> Bounds {
+    let x = a.x.to_i64()
+    let y = a.y.to_i64()
+    let end_x = x + a.width.to_i64()
+    let end_y = y + a.height.to_i64()
+    let pad = if a.tool is .Line || a.tool is .Arrow { a.stroke.to_i64() + 9 } else { 0 }
+    Bounds {
+        left: std.num.max(0, std.num.min(x, end_x) - pad).to_u64()
+        top: std.num.max(0, std.num.min(y, end_y) - pad).to_u64()
+        right: std.num.min(image.width, std.num.max(0, std.num.max(x, end_x) + pad).to_u64())
+        bottom: std.num.min(image.height, std.num.max(0, std.num.max(y, end_y) + pad).to_u64())
+    }
+}
+
+// Straight RGBA source-over, including partially transparent destinations.
+priv fn blend(mut pixels: Vec<u8>, i: u64, c: Color) {
+    let src = c.a.to_u64() * 255
+    if src == 0 { return }
+    let dst = pixels[i+3].to_u64() * (255 - c.a.to_u64())
+    let alpha = src + dst
+    let rgb = [c.r, c.g, c.b]
+    for k in 0..3 {
+        pixels[i+k] = ((rgb[k].to_u64()*src + pixels[i+k].to_u64()*dst + alpha/2)/alpha).to_u8()
+    }
+    pixels[i+3] = ((alpha + 127) / 255).to_u8()
+}
+
+priv fn mosaic(mut image: ImageBuffer, b: Bounds, size: u64) {
+    let top = b.top
+    while top < b.bottom {
+        let bottom = std.num.min(top + size, b.bottom)
+        let left = b.left
+        while left < b.right {
+            let right = std.num.min(left + size, b.right)
+            let count = (bottom-top)*(right-left)
+            for k in 0..4 {
+                let sum: u64 = 0
+                for y in top..bottom {
+                    for x in left..right { sum += image.pixels[(y*image.width+x)*4+k].to_u64() }
+                }
+                let value = (sum/count).to_u8()
+                for y in top..bottom {
+                    for x in left..right { image.pixels[(y*image.width+x)*4+k] = value }
+                }
+            }
+            left = right
+        }
+        top = bottom
+    }
+}
+
+// Sliding sums avoid rescanning the box for each pixel. Reuse one channel
+// of scratch space and round only after both axes have been accumulated.
+priv fn blur(mut image: ImageBuffer, b: Bounds, r: u64) {
+    let w = b.right - b.left
+    let h = b.bottom - b.top
+    let rows: Vec<u32> = Vec.filled(w*h, 0)
+    for k in 0..4 {
+        for y in 0..h {
+            let offset = ((b.top+y)*image.width+b.left)*4+k
+            let sum: u32 = 0
+            for x in 0..std.num.min(r,w) { sum += image.pixels[offset+4*x].to_u32() }
+            for x in 0..w {
+                if x+r < w { sum += image.pixels[offset+4*(x+r)].to_u32() }
+                if x > r { sum -= image.pixels[offset+4*(x-r-1)].to_u32() }
+                rows[y*w+x] = sum
+            }
+        }
+        for x in 0..w {
+            let cols = std.num.min(x+r+1,w) - (x - std.num.min(x,r))
+            let sum: u64 = 0
+            for y in 0..std.num.min(r,h) { sum += rows[y*w+x].to_u64() }
+            for y in 0..h {
+                if y+r < h { sum += rows[(y+r)*w+x].to_u64() }
+                if y > r { sum -= rows[(y-r-1)*w+x].to_u64() }
+                let count = cols * (std.num.min(y+r+1,h) - (y - std.num.min(y,r)))
+                image.pixels[((b.top+y)*image.width+b.left+x)*4+k] = (sum/count).to_u8()
+            }
+        }
+    }
+}
+
+// Five columns per glyph, least significant bit at the top.
+priv fn digit(a: Annotation, x: i64, y: i64) -> bool {
+    let font: [u8; 50] = [
+        62,81,73,69,62, 0,66,127,64,0, 66,97,81,73,70, 33,65,69,75,49, 24,20,18,127,16,
+        39,69,69,69,57, 60,74,73,73,48, 1,113,9,5,3, 54,73,73,73,54, 6,73,73,41,30
+    ]
+    let n = a.number
+    let digits: i64 = 1
+    while n >= 10 {
+        n /= 10
+        digits += 1
+    }
+    let col = x - (a.width.to_i64() - (6*digits - 1))/2
+    let row = y - (a.height.to_i64() - 7)/2
+    if col < 0 || col >= digits*6 || col%6 == 5 || row < 0 || row >= 7 { return false }
+    n = a.number
+    for i in 0..(digits - 1 - col/6).to_u64() { n /= 10 }
+    let bits = font[(n%10).to_u64()*5 + (col%6).to_u64()]
+    (bits >> row.to_u8()) & 1 == 1
+}
+
+priv fn draw(mut image: ImageBuffer, a: Annotation) {
+    if !(a.tool is .Line || a.tool is .Arrow) && (a.width <= 0 || a.height <= 0) { return }
+    let b = bounds(a, image)
+    if b.left >= b.right || b.top >= b.bottom { return }
+    if a.tool is .Pixelate { return mosaic(mut image, b, std.num.max(1, a.size.to_u64())) }
+    if a.tool is .Blur { return blur(mut image, b, a.size.to_u64()) }
+    let ink = a.color
+    if a.tool is .Highlight { ink.a = ink.a / 2 }
+    for y in b.top..b.bottom {
+        for x in b.left..b.right {
+            let dx = x.to_i64() - a.x.to_i64()
+            let dy = y.to_i64() - a.y.to_i64()
+            if covers(a, dx, dy) {
+                let i = (y*image.width+x)*4
+                blend(mut image.pixels, i, ink)
+                if a.tool is .StepNumber && digit(a, dx, dy) {
+                    blend(mut image.pixels, i, Color { r: 255, g: 255, b: 255 })
+                }
+            }
+        }
+    }
+}
+
+pub fn AnnotationDoc.render(doc: AnnotationDoc, base: ImageBuffer) -> ImageBuffer {
+    let image = base.clone()
+    let len = image.pixels.len()
+    if image.width == 0 || len%4 != 0 || len/4/image.width != image.height ||
+        len/4%image.width != 0 { return move image }
+    for item in doc.items { draw(mut image, item) }
+    move image
+}

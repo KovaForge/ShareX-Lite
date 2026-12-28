@@ -1,0 +1,89 @@
+namespace s3
+
+priv fn config() -> Config {
+    Config { bucket: "example-bucket", aws_region: "us-east-1", prefix: "screens" }
+}
+
+test "FIPS 180 SHA256 abc" {
+    let hash = std.crypto.sha256(std.bytes.of_str("abc"))
+    assert std.enc.hex_32(hash) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "RFC 4231 HMAC SHA256 case 1" {
+    let key: Vec<u8> = Vec.filled(20, 11)
+    assert std.enc.hex_32(mac(key, "Hi There")) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+}
+
+test "virtual hosting and UTF8 canonical path" {
+    let dest = destination(config(), "a b/+%?#~é.png")?
+    assert dest.upload_url == "https://example-bucket.s3.us-east-1.amazonaws.com/screens/a%20b/%2B%25%3F%23~%C3%A9.png"
+    assert dest.public_url == dest.upload_url
+}
+
+test "custom endpoint path style and independent public domain" {
+    let c = config()
+    c.prefix = "screens/"
+    c.endpoint = "https://store.example:9000/"
+    c.path_style = true
+    c.public_domain = "https://cdn.example"
+    let dest = destination(c, "clip.gif")?
+    assert dest.host == "store.example:9000"
+    assert dest.upload_url == "https://store.example:9000/example-bucket/screens/clip.gif"
+    assert dest.public_url == "https://cdn.example/screens/clip.gif"
+    c.path_style = false
+    c.prefix = ""
+    assert destination(c, "clip.gif")?.upload_url == "https://example-bucket.store.example:9000/clip.gif"
+}
+
+test "invalid origins and ambiguous keys" {
+    let c = config()
+    for bad in ["http://store.example", "https://a@b", "https://store.example/path", "https://host:65536", "https://", "https://a\nb"] {
+        c.endpoint = bad.clone()
+        assert destination(c, "clip.gif") is .Err(.InvalidEndpoint)
+    }
+    assert destination(config(), "../clip.gif") is .Err(.InvalidKey)
+    assert destination(config(), "") is .Err(.InvalidKey)
+}
+
+test "missing environment credentials and invalid date" {
+    provide { std.sys.Env.Empty } {
+        assert sign_put(config(), "clip.gif", [], "20260102T030405Z") is .Err(.MissingCredentials)
+        assert sign_put(config(), "clip.gif", [], "20260102") is .Err(.InvalidDate)
+    }
+}
+
+test "PUT signatures match independent fixed vectors with and without token" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "TESTID")
+        let body = std.bytes.of_str("abc")
+        let utc = "20260102T030405Z"
+        assert sign_put(config(), "a b.png", body, utc) is .Err(.MissingCredentials)
+        std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "example-test-value")
+        let p = sign_put(config(), "a b.png", body, utc)?
+        let auth = p.headers.get("Authorization")?
+        assert auth == "AWS4-HMAC-SHA256 Credential=TESTID/20260102/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=a9c43f0206663cc9a9fd70964d5d1c9bbace74c787beddf98007742de43b8e00"
+        assert p.headers.get("x-amz-date")? == utc
+        assert !p.headers.contains("x-amz-security-token")
+        assert sign_put(config(), "a b.png", body, utc)?.headers.get("Authorization")? == auth
+        std.sys.Env.Test.set("SHAREX_S3_SESSION_TOKEN", "test-token")
+        let temp = sign_put(config(), "a b.png", body, utc)?
+        assert temp.headers.get("x-amz-security-token")? == "test-token"
+        assert temp.headers.get("Authorization")?.ends_with("Signature=1183f8ff6aa09945c9fea653b400d5b85bcf15197c43b53f8df4e85c86f0a2f1")
+        std.sys.Env.Test.set("SHAREX_S3_SESSION_TOKEN", "bad\r\nheader")
+        assert sign_put(config(), "a b.png", body, utc) is .Err(.InvalidCredentials)
+    }
+}
+
+test "path style signs bucket port and empty body" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "TESTID")
+        std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "example-test-value")
+        let c = config()
+        c.endpoint = "https://store.example:9000"
+        c.aws_region = "auto"
+        c.path_style = true
+        let p = sign_put(c, "a+b.png", [], "20260102T030405Z")?
+        assert p.headers.get("host")? == "store.example:9000"
+        assert p.headers.get("Authorization")?.ends_with("Signature=03a7e33fe7ba8c33af712fccb19824178bf78f309732aed62f40a8d90b718777")
+    }
+}

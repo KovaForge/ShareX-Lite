@@ -1,0 +1,10 @@
+Package {
+    name: "recording"
+    src: "."
+    caps: [.Env, .Fs, .Process]
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/recording/*_tests.blood"] }
+        Batch { name: "recording", include: ["pkg/recording/*.blood"] }
+    ]
+}

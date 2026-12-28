@@ -1,0 +1,197 @@
+namespace recording
+
+@derive(Copy)
+pub enum Target { X11, Wayland, Windows, DesktopDuplication, MacOS }
+@derive(Copy)
+pub enum Encoder { Software, Vaapi, VideoToolbox, Nvenc }
+@derive(Copy)
+pub enum Format { Mp4, Gif }
+@derive(Copy)
+pub enum PlanError { InvalidRegion, InvalidFps, InvalidQuality, InvalidOutput, InvalidSource, Unsupported }
+
+@derive(Copy)
+pub struct Region {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64
+    pub height: i64
+}
+
+pub struct Config {
+    pub target: Target
+    pub area: Region
+    pub output: str
+    pub format: Format = .Mp4
+    pub encoder: Encoder = .Software
+    pub fps: u64 = 30
+    pub crf: u64 = 23
+    pub display: str = ":0.0"
+    // AVFoundation screen index or DXGI output index.
+    pub screen: u64 = 0
+    // Empty disables audio. Otherwise use the platform's audio device name/index.
+    pub audio: str = ""
+    pub device: str = "/dev/dri/renderD128"
+}
+
+pub struct Command {
+    pub program: str = "ffmpeg"
+    pub args: Vec<str>
+}
+
+pub struct Plan {
+    pub capture: Command
+    pub after_stop: Vec<Command>
+    // Use an exclusive working location with absent files (-n). Clean up only owned files.
+    pub temporary: Vec<str>
+}
+
+pub fn even_region(r: Region) -> Result<Region, PlanError> {
+    if r.x < 0 || r.y < 0 || r.width < 2 || r.height < 2 ||
+        r.x > 2147483647 - r.width || r.y > 2147483647 - r.height {
+        return .Err(.InvalidRegion)
+    }
+    .Ok(Region { x: r.x, y: r.y, width: r.width - r.width % 2, height: r.height - r.height % 2 })
+}
+
+// FFmpeg interprets a leading scheme as a protocol even without "//".
+priv fn local_output(path: str, suffix: str) -> bool {
+    if !path.ends_with(suffix) || path.starts_with("-") || path.contains("\0") { return false }
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+        if b == ':' {
+            let drive = path.byte(0)
+            if i != 1 || path.len() < 3 || !((drive >= 'A' && drive <= 'Z') ||
+                (drive >= 'a' && drive <= 'z')) { return false }
+            if path.byte(2) != '/' && path.byte(2) != '\\' { return false }
+        }
+    }
+    start + suffix.len() < path.len()
+}
+
+priv fn validate(c: Config) -> Result<Region, PlanError> {
+    if c.fps == 0 || c.fps > 240 { return .Err(.InvalidFps) }
+    if c.crf > 51 { return .Err(.InvalidQuality) }
+    let suffix = if c.format is .Gif { ".gif" } else { ".mp4" }
+    if !local_output(c.output, suffix) { return .Err(.InvalidOutput) }
+    if c.audio.contains("\0") || c.display.contains("\0") || c.device.contains("\0") ||
+        (c.target is .X11 && c.display.is_empty()) { return .Err(.InvalidSource) }
+    if c.format is .Gif && (!c.audio.is_empty() || !(c.encoder is .Software)) {
+        return .Err(.Unsupported)
+    }
+    if c.encoder is .Vaapi && (!(c.target is .X11 || c.target is .Wayland) || c.device.is_empty()) {
+        return .Err(.Unsupported)
+    }
+    if c.encoder is .VideoToolbox && !(c.target is .MacOS) { return .Err(.Unsupported) }
+    if c.encoder is .Nvenc && c.target is .MacOS { return .Err(.Unsupported) }
+    even_region(c.area)
+}
+
+priv fn pair(mut args: Vec<str>, key: str, value: str) {
+    args.push(key.clone())
+    args.push(value.clone())
+}
+
+priv fn input(mut args: Vec<str>, c: Config, r: Region) -> str {
+    let size = "${r.width}x${r.height}"
+    let filter = ""
+    match c.target {
+        .DesktopDuplication => {
+            pair(mut args, "-f", "lavfi")
+            pair(mut args, "-i", "ddagrab=output_idx=${c.screen}:framerate=${c.fps}:video_size=$size:offset_x=${r.x}:offset_y=${r.y}")
+            filter = "hwdownload,format=bgra,"
+        },
+        .MacOS => {
+            pair(mut args, "-f", "avfoundation")
+            pair(mut args, "-framerate", "${c.fps}")
+            pair(mut args, "-i", "${c.screen}:${c.audio}")
+            filter = "crop=${r.width}:${r.height}:${r.x}:${r.y},"
+        },
+        .X11 | .Windows => {
+            let x11 = c.target is .X11
+            pair(mut args, "-f", if x11 { "x11grab" } else { "gdigrab" })
+            pair(mut args, "-framerate", "${c.fps}")
+            pair(mut args, "-video_size", size)
+            if x11 {
+                pair(mut args, "-i", "${c.display}+${r.x},${r.y}")
+            } else {
+                pair(mut args, "-offset_x", "${r.x}")
+                pair(mut args, "-offset_y", "${r.y}")
+                pair(mut args, "-i", "desktop")
+            }
+        },
+        .Wayland => {},
+    }
+    if !c.audio.is_empty() && !(c.target is .MacOS) {
+        let linux = c.target is .X11
+        pair(mut args, "-f", if linux { "pulse" } else { "dshow" })
+        pair(mut args, "-i", if linux { c.audio.clone() } else { "audio=${c.audio}" })
+    }
+    filter
+}
+
+priv fn mp4(mut args: Vec<str>, c: Config, filter: str) {
+    if c.encoder is .Vaapi {
+        pair(mut args, "-vf", "${filter}format=nv12,hwupload")
+        pair(mut args, "-c:v", "h264_vaapi")
+        pair(mut args, "-qp", "${c.crf}")
+    } else {
+        pair(mut args, "-vf", "${filter}format=yuv420p")
+        pair(mut args, "-pix_fmt", "yuv420p")
+        match c.encoder {
+            .Software => {
+                pair(mut args, "-c:v", "libx264")
+                pair(mut args, "-crf", "${c.crf}")
+            },
+            .Nvenc => {
+                pair(mut args, "-c:v", "h264_nvenc")
+                pair(mut args, "-cq", "${c.crf}")
+            },
+            .VideoToolbox => {
+                pair(mut args, "-c:v", "h264_videotoolbox")
+                pair(mut args, "-q:v", "${100 - c.crf * 99 / 51}")
+            },
+            .Vaapi => {},
+        }
+    }
+    if c.audio.is_empty() { args.push("-an") } else { pair(mut args, "-c:a", "aac") }
+    args.push(c.output.clone())
+}
+
+// Run argv directly. Replay one lossless recording for both GIF passes.
+pub fn plan(c: Config) -> Result<Plan, PlanError> {
+    let r = validate(c)?
+    let raw = "${c.output}.capture.mkv"
+    let palette = "${c.output}.palette.png"
+    let args: Vec<str> = ["-n"]
+    if c.encoder is .Vaapi { pair(mut args, "-vaapi_device", c.device) }
+    let steps: Vec<Command> = []
+    let files: Vec<str> = []
+    let capture = if c.target is .Wayland {
+        let wf: Vec<str> = ["-g", "${r.x},${r.y} ${r.width}x${r.height}", "-r", "${c.fps}", "-c", "ffv1"]
+        if !c.audio.is_empty() { wf.push("--audio=${c.audio}") }
+        pair(mut wf, "-f", raw)
+        if c.format is .Mp4 {
+            pair(mut args, "-i", raw)
+            mp4(mut args, c, "")
+            steps.push(Command { args: move args })
+        }
+        Command { program: "wf-recorder", args: move wf }
+    } else {
+        let filter = input(mut args, c, r)
+        if c.format is .Gif {
+            pair(mut args, "-vf", "${filter}format=bgra")
+            pair(mut args, "-c:v", "ffv1")
+            args.push(raw.clone())
+        } else { mp4(mut args, c, filter) }
+        Command { args: move args }
+    }
+    if c.target is .Wayland || c.format is .Gif { files.push(raw.clone()) }
+    if c.format is .Gif {
+        files.push(palette.clone())
+        steps.push(Command { args: ["-n", "-i", raw.clone(), "-vf", "palettegen", "-frames:v", "1", "-update", "1", palette.clone()] })
+        steps.push(Command { args: ["-n", "-i", raw.clone(), "-i", palette.clone(), "-filter_complex", "[0:v][1:v]paletteuse", "-loop", "0", c.output.clone()] })
+    }
+    .Ok(Plan { capture: move capture, after_stop: move steps, temporary: move files })
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "scrolling"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/scrolling/*_tests.blood"] }
+        Batch { name: "scrolling", include: ["pkg/scrolling/*.blood"] }
+    ]
+}

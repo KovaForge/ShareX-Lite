@@ -1,0 +1,10 @@
+Package {
+    name: "tray"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/tray/*_tests.blood"] }
+        Batch { name: "tray", include: ["pkg/tray/*.blood"] }
+    ]
+}

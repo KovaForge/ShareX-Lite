@@ -1,0 +1,10 @@
+Package {
+    name: "hotkeys"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/hotkeys/*_tests.blood"] }
+        Batch { name: "hotkeys", include: ["pkg/hotkeys/*.blood"] }
+    ]
+}

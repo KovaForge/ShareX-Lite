@@ -1,0 +1,90 @@
+namespace recording
+
+priv fn config(target: Target) -> Config {
+    Config { target: target, area: Region { x: 7, y: 9, width: 641, height: 481 }, output: "my clip.mp4" }
+}
+
+test "X11 software MP4 arguments" {
+    let c = config(.X11)
+    c.fps = 60
+    c.crf = 17
+    let p = plan(c)?
+    let expected: Vec<str> = ["-n", "-f", "x11grab", "-framerate", "60", "-video_size", "640x480",
+        "-i", ":0.0+7,9", "-vf", "format=yuv420p", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+        "-crf", "17", "-an", "my clip.mp4"]
+    assert p.capture.args == expected
+    assert p.after_stop.is_empty() && p.temporary.is_empty()
+}
+
+test "Windows capture devices and NVENC" {
+    let c = config(.Windows)
+    c.audio = "Mic"
+    c.encoder = .Nvenc
+    let p = plan(c)?
+    assert p.capture.args.contains("gdigrab") && p.capture.args.contains("-offset_y")
+    assert p.capture.args.contains("audio=Mic") && p.capture.args.contains("aac")
+    assert p.capture.args.contains("h264_nvenc")
+    c.target = .DesktopDuplication
+    let d = plan(c)?
+    assert d.capture.args.contains("ddagrab=output_idx=0:framerate=30:video_size=640x480:offset_x=7:offset_y=9")
+    assert d.capture.args.contains("hwdownload,format=bgra,format=yuv420p")
+}
+
+test "macOS crop and audio index" {
+    let c = config(.MacOS)
+    c.encoder = .VideoToolbox
+    c.screen = 2
+    c.audio = "1"
+    let p = plan(c)?
+    assert p.capture.args.contains("avfoundation") && p.capture.args.contains("2:1")
+    assert p.capture.args.contains("crop=640:480:7:9,format=yuv420p")
+    assert p.capture.args.contains("h264_videotoolbox")
+}
+
+test "Wayland records once then uploads NV12 to VAAPI" {
+    let c = config(.Wayland)
+    c.audio = "default"
+    c.encoder = .Vaapi
+    let p = plan(c)?
+    assert p.capture.program == "wf-recorder"
+    assert p.capture.args.contains("7,9 640x480") && p.capture.args.contains("--audio=default")
+    assert p.after_stop.len() == 1 && p.temporary.len() == 1
+    assert p.after_stop[0].args.contains(p.temporary[0])
+    assert p.after_stop[0].args.contains("format=nv12,hwupload")
+    assert p.after_stop[0].args.contains("h264_vaapi")
+}
+
+test "GIF palette passes reuse one recording" {
+    let c = config(.X11)
+    c.format = .Gif
+    c.output = "clip.gif"
+    let p = plan(c)?
+    assert p.after_stop.len() == 2 && p.temporary.len() == 2
+    assert p.capture.args.contains(p.temporary[0])
+    assert p.after_stop[0].args.contains("palettegen") && p.after_stop[0].args.contains(p.temporary[0])
+    assert p.after_stop[1].args.contains("[0:v][1:v]paletteuse")
+    assert p.after_stop[1].args.contains(p.temporary[1]) && p.after_stop[1].args.contains(c.output)
+    c.audio = "default"
+    assert plan(c) is .Err(.Unsupported)
+}
+
+test "invalid geometry fps quality and output" {
+    let c = config(.Windows)
+    let r = even_region(c.area)?
+    assert r.width == 640 && r.height == 480
+    c.area.width = 1
+    assert plan(c) is .Err(.InvalidRegion)
+    c.area.width = 2
+    c.fps = 0
+    assert plan(c) is .Err(.InvalidFps)
+    c.fps = 241
+    assert plan(c) is .Err(.InvalidFps)
+    c.fps = 30
+    c.crf = 52
+    assert plan(c) is .Err(.InvalidQuality)
+    c.crf = 23
+    for path in ["", "-bad.mp4", "pipe:clip.mp4", "dir/.mp4", "clip.gif", "clip\0.mp4"] {
+        c.output = path.clone()
+        assert plan(c) is .Err(.InvalidOutput)
+    }
+}

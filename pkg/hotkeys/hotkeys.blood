@@ -1,0 +1,185 @@
+namespace hotkeys
+
+@derive(Copy, std.Eq)
+pub enum Action { RegionCapture, ScrollingCapture, VideoRecording }
+
+@derive(Copy)
+pub enum Error {
+    Empty, EmptyPart, MissingKey, MultipleKeys, UnknownKey, RepeatedModifier
+    Conflict { first: Action, second: Action }
+}
+
+// Store the resolved key once. The modifier bits use RegisterHotKey's layout.
+pub struct Chord {
+    priv name: str
+    priv symbol: str
+    priv keysym: u32
+    priv vk: u32
+    priv mac: u32
+    priv mods: u32 = 0
+}
+
+pub struct Bindings {
+    pub capture: Chord
+    pub scrolling: Chord
+    pub recording: Chord
+}
+
+priv fn key(name: str, symbol: str, keysym: u32, vk: u32, mac: u32) -> Chord {
+    Chord { name: name.clone(), symbol: symbol.clone(), keysym: keysym, vk: vk, mac: mac }
+}
+
+priv fn print_screen() -> Chord { key("PrintScreen","Print",0xff61,0x2c,105) }
+
+priv fn resolve(s: str) -> Result<Chord, Error> {
+    // macOS has no PrintScreen key. Use the physical F13 position on extended
+    // keyboards and US ANSI positions for letters and digits.
+    match s {
+        "PRINTSCREEN" | "PRINT" | "PRTSC" | "PRTSCN" => return .Ok(print_screen()),
+        "SPACE" => return .Ok(key("Space","space",32,32,49)),
+        "RETURN" | "ENTER" => return .Ok(key("Enter","Return",0xff0d,13,36)),
+        "ESC" | "ESCAPE" => return .Ok(key("Escape","Escape",0xff1b,27,53)),
+        "TAB" => return .Ok(key("Tab","Tab",0xff09,9,48)),
+        "BACKSPACE" => return .Ok(key("Backspace","BackSpace",0xff08,8,51)),
+        "DEL" | "DELETE" => return .Ok(key("Delete","Delete",0xffff,46,117)),
+        _ => {},
+    }
+    if s.len() == 1 {
+        let c = s.byte(0)
+        if c >= 'A' && c <= 'Z' {
+            let codes: [u32; 26] = [0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6]
+            return .Ok(key(s,std.text.ascii_lower_str(s),std.text.ascii_lower(c).to_u32(),c.to_u32(),codes[(c-'A').to_u64()]))
+        }
+        if c >= '0' && c <= '9' {
+            let codes: [u32; 10] = [29,18,19,20,21,23,22,26,28,25]
+            return .Ok(key(s,s,c.to_u32(),c.to_u32(),codes[(c-'0').to_u64()]))
+        }
+    }
+    if s.starts_with("F") {
+        let n = std.num.parse_u64(s[1..s.len()]) ?? 0
+        if n >= 1 && n <= 12 && s == "F$n" {
+            let codes: [u32; 12] = [122,120,99,118,96,97,98,100,101,109,103,111]
+            return .Ok(key(s,s,0xffbd+n.to_u32(),0x6f+n.to_u32(),codes[n-1]))
+        }
+    }
+    .Err(.UnknownKey)
+}
+
+pub fn parse(text: str) -> Result<Chord, Error> {
+    if text.trim().is_empty() { return .Err(.Empty) }
+    let mods: u32 = 0
+    let name = ""
+    for part in text.split("+") {
+        let token = std.text.ascii_upper_str(part.trim())
+        let bit: u32 = match token {
+            "" => return .Err(.EmptyPart),
+            "CTRL" | "CONTROL" => 2,
+            "ALT" | "OPTION" => 1,
+            "SHIFT" => 4,
+            "SUPER" | "WIN" | "META" | "CMD" | "COMMAND" | "LOGO" => 8,
+            _ => 0,
+        }
+        if bit == 0 {
+            if !name.is_empty() { return .Err(.MultipleKeys) }
+            name = move token
+        } else {
+            if (mods & bit) != 0 { return .Err(.RepeatedModifier) }
+            mods = mods | bit
+        }
+    }
+    if name.is_empty() { return .Err(.MissingKey) }
+    let chord = resolve(name)?
+    chord.mods = mods
+    .Ok(move chord)
+}
+
+priv fn modifiers(c: Chord, names: [str; 4], sep: str) -> str {
+    let bits: [u32; 4] = [2,1,4,8]
+    let out = ""
+    for i in 0..4 {
+        if (c.mods & bits[i]) != 0 {
+            if !out.is_empty() { out.push(sep) }
+            out.push(names[i])
+        }
+    }
+    move out
+}
+
+pub fn format(c: Chord) -> str {
+    let prefix = modifiers(c,["Ctrl","Alt","Shift","Super"],"+")
+    if prefix.is_empty() { c.name.clone() } else { "$prefix+${c.name}" }
+}
+
+priv fn same(a: Chord, b: Chord) -> bool { a.mods == b.mods && a.vk == b.vk }
+
+pub fn validate(b: Bindings) -> Result<(), Error> {
+    if same(b.capture,b.scrolling) { return .Err(.Conflict { first: .RegionCapture, second: .ScrollingCapture }) }
+    if same(b.capture,b.recording) { return .Err(.Conflict { first: .RegionCapture, second: .VideoRecording }) }
+    if same(b.scrolling,b.recording) { return .Err(.Conflict { first: .ScrollingCapture, second: .VideoRecording }) }
+    .Ok(())
+}
+
+pub fn defaults() -> Bindings {
+    let capture = print_screen()
+    let scrolling = capture.clone()
+    let recording = capture.clone()
+    scrolling.mods = 6
+    recording.mods = 4
+    Bindings { capture: move capture, scrolling: move scrolling, recording: move recording }
+}
+
+@derive(Copy)
+pub struct Native { pub code: u32, pub mask: u32 }
+
+pub fn windows(c: Chord) -> Native { Native { code: c.vk, mask: c.mods } }
+
+// X11 assumes Alt on Mod1 and Super on Mod4. Num/Caps Lock are handled by the adapter.
+pub fn x11(c: Chord) -> Native {
+    let mask: u32 = 0
+    if (c.mods & 2) != 0 { mask += 4 }
+    if (c.mods & 1) != 0 { mask += 8 }
+    if (c.mods & 4) != 0 { mask += 1 }
+    if (c.mods & 8) != 0 { mask += 64 }
+    Native { code: c.keysym, mask: mask }
+}
+
+pub fn wayland(c: Chord) -> str {
+    let prefix = modifiers(c,["CTRL","ALT","SHIFT","LOGO"],"+")
+    if prefix.is_empty() { c.symbol.clone() } else { "$prefix+${c.symbol}" }
+}
+
+// The adapter registers these IDs with Hyprland's global shortcuts protocol.
+pub fn hyprland(c: Chord, action: Action) -> str {
+    let prefix = modifiers(c,["CTRL","ALT","SHIFT","SUPER"],"")
+    let id = match action {
+        .RegionCapture => "region-capture",
+        .ScrollingCapture => "scrolling-capture",
+        .VideoRecording => "video-recording",
+    }
+    "bind = $prefix, ${c.symbol}, global, sharex-lite:$id"
+}
+
+@derive(Copy)
+pub struct MacBinding { pub keycode: u32, pub carbon: u32, pub cg_event: u32 }
+
+pub fn macos(c: Chord) -> MacBinding {
+    let carbon: u32 = 0
+    let cg: u32 = 0
+    if (c.mods & 2) != 0 {
+        carbon += 0x1000
+        cg += 0x40000
+    }
+    if (c.mods & 1) != 0 {
+        carbon += 0x800
+        cg += 0x80000
+    }
+    if (c.mods & 4) != 0 {
+        carbon += 0x200
+        cg += 0x20000
+    }
+    if (c.mods & 8) != 0 {
+        carbon += 0x100
+        cg += 0x100000
+    }
+    MacBinding { keycode: c.mac, carbon: carbon, cg_event: cg }
+}

@@ -1,0 +1,133 @@
+namespace annotations
+
+priv fn blank(w: u64, h: u64) -> ImageBuffer {
+    ImageBuffer { width: w, height: h, pixels: Vec.filled(w*h*4, 0) }
+}
+
+priv fn shape(tool: Tool) -> Annotation {
+    Annotation { tool: tool, x: 1, y: 1, width: 5, height: 5 }
+}
+
+priv fn paint(a: Annotation, base: ImageBuffer) -> ImageBuffer {
+    let doc = AnnotationDoc.new()
+    doc.add(a)
+    doc.render(base)
+}
+
+priv fn alpha(f: ImageBuffer, x: u64, y: u64) -> u8 {
+    f.pixels[(y*f.width+x)*4+3]
+}
+
+test "rect outline and filled interior leave base untouched" {
+    let base = blank(7,7)
+    let a = shape(.Rect)
+    let edge = paint(a,base)
+    assert alpha(edge,1,1) == 255 && alpha(edge,3,3) == 0
+    a.filled = true
+    let fill = paint(a,base)
+    assert alpha(fill,3,3) == 255 && alpha(fill,6,6) == 0
+    assert alpha(base,1,1) == 0
+}
+
+test "ellipse corners and hollow center" {
+    let a = shape(.Ellipse)
+    let edge = paint(a,blank(7,7))
+    assert alpha(edge,1,1) == 0 && alpha(edge,3,1) == 255
+    assert alpha(edge,3,3) == 0
+    a.filled = true
+    assert alpha(paint(a,blank(7,7)),3,3) == 255
+}
+
+test "line and arrowhead in reverse direction" {
+    let a = Annotation { tool: .Line, x: 14, y: 5, width: -12, height: 0 }
+    let line = paint(a,blank(16,11))
+    assert alpha(line,2,5) == 255 && alpha(line,6,7) == 0
+    a.tool = .Arrow
+    let arrow = paint(a,blank(16,11))
+    assert alpha(arrow,6,7) == 255 && alpha(arrow,1,5) == 0
+}
+
+test "straight alpha compositing over partial and opaque pixels" {
+    let base = ImageBuffer { width: 2, height: 1, pixels: [0,0,255,128,0,0,255,255] }
+    let a = Annotation { tool: .Rect, x: 0, y: 0, width: 2, height: 1,
+        color: Color { r: 255, g: 0, b: 0, a: 128 } }
+    let expected: Vec<u8> = [170,0,85,192,128,0,127,255]
+    assert paint(a,base).pixels == expected
+    a.tool = .Highlight
+    a.color.a = 255
+    let h = paint(a,base)
+    assert h.pixels[4] == 127 && h.pixels[6] == 128 && h.pixels[7] == 255
+}
+
+test "bounded blur uses original pixels and smaller edge windows" {
+    let base = blank(5,5)
+    base.pixels[48] = 252
+    base.pixels[0] = 255
+    let a = Annotation { tool: .Blur, x: 1, y: 1, width: 3, height: 3, size: 1 }
+    let f = paint(a,base)
+    assert f.pixels[0] == 255 && f.pixels[24] == 63 && f.pixels[48] == 28
+    assert f.pixels[28] == 42 && f.pixels[72] == 63
+}
+
+test "pixelate handles partial blocks without sampling neighbors" {
+    let base = blank(5,2)
+    base.pixels[0] = 255
+    base.pixels[4] = 200
+    base.pixels[12] = 80
+    let a = Annotation { tool: .Pixelate, x: 1, y: 0, width: 3, height: 2, size: 2 }
+    let f = paint(a,base)
+    assert f.pixels[0] == 255 && f.pixels[4] == 50 && f.pixels[28] == 50
+    assert f.pixels[12] == 40 && f.pixels[32] == 40 && f.pixels[16] == 0
+}
+
+test "step badge paints centered white digits" {
+    let a = Annotation { tool: .StepNumber, x: 0, y: 0, width: 17, height: 17, number: 10 }
+    let f = paint(a,blank(17,17))
+    assert alpha(f,0,0) == 0 && alpha(f,8,8) == 255
+    assert f.pixels[(8*17+5)*4+1] == 255 && f.pixels[(8*17+9)*4+1] == 255
+    assert f.pixels[(8*17+8)*4+1] == 30
+}
+
+test "clipped shapes empty rectangles and malformed buffers" {
+    let base = blank(3,3)
+    let a = Annotation { tool: .Rect, x: -2, y: -2, width: 3, height: 3, filled: true }
+    let f = paint(a,base)
+    assert alpha(f,0,0) == 255 && alpha(f,1,0) == 0
+    for tool in [Tool.Rect, Tool.Ellipse, Tool.Highlight, Tool.Pixelate, Tool.Blur, Tool.StepNumber] {
+        a.tool = tool
+        a.width = 0
+        assert paint(a,base).pixels == base.pixels
+        a.width = 2147483647
+        a.x = 2147483647
+        assert paint(a,base).pixels == base.pixels
+    }
+    base.pixels.clear()
+    assert paint(shape(.Rect),base).pixels.is_empty()
+}
+
+test "topmost hit follows movement undo redo and clear" {
+    let doc = AnnotationDoc.new()
+    assert !doc.undo() && !doc.redo()
+    doc.add(shape(.Highlight))
+    doc.add(shape(.Rect))
+    assert doc.hit_test(1,1) == .Some(1) && doc.hit_test(3,3) == .Some(0)
+    assert !doc.move_by(2,5,0) && doc.move_by(1,5,0)
+    assert doc.hit_test(6,1) == .Some(1)
+    doc.clear()
+    assert doc.hit_test(6,1).is_none()
+    assert doc.undo() && doc.undo() && doc.hit_test(1,1) == .Some(1)
+    assert doc.redo() && doc.redo() && doc.hit_test(6,1).is_none()
+    assert doc.undo() && doc.undo() && doc.undo()
+    assert doc.hit_test(1,1) == .Some(0)
+    assert doc.redo() && doc.undo()
+    doc.add(shape(.Ellipse))
+    assert !doc.redo() && doc.hit_test(1,1) == .Some(0)
+}
+
+test "diagonal endpoints and overflow-safe moves" {
+    let doc = AnnotationDoc.new()
+    doc.add(Annotation { tool: .Line, x: 1, y: 1, width: 3, height: 2 })
+    assert doc.hit_test(4,3) == .Some(0)
+    assert !doc.move_by(0,2147483647,0)
+    assert alpha(doc.render(blank(5,4)),4,3) == 255
+}

@@ -1,0 +1,134 @@
+namespace region_select
+
+priv fn point(x: i64, y: i64) -> Point { Point { x: x, y: y } }
+
+priv fn bounds(l: i64, t: i64, r: i64, b: i64) -> Bounds {
+    Bounds { left: l, top: t, right: r, bottom: b }
+}
+
+priv fn ready() -> Selection fails { std.NotFound } {
+    let .Some(s) = Selection.new([bounds(0,0,100,100)]) else { fail std.NotFound {} }
+    s.pointer_down(point(60,60))
+    s.pointer_up(point(20,20),false)
+    move s
+}
+
+priv fn check_area(s: Selection, expected: Bounds) {
+    let .Some(b) = s.area() else {
+        assert false
+        return
+    }
+    assert b.left == expected.left && b.top == expected.top
+    assert b.right == expected.right && b.bottom == expected.bottom
+}
+
+test "inverted drag and zero area" {
+    let s = ready()?
+    assert s.state() is .Ready
+    check_area(s,bounds(20,20,60,60))
+    s.pointer_down(point(75,75))
+    s.pointer_up(point(75,85),false)
+    assert s.state() is .Idle && s.area().is_none()
+    assert Selection.new([]).is_none()
+    assert Selection.new([bounds(0,0,0,2)]).is_none()
+}
+
+test "negative virtual coordinates gaps and monitor clamping" {
+    let .Some(s) = Selection.new([bounds(-120,-10,0,80),bounds(10,0,100,90)]) else { fail std.NotFound {} }
+    assert s.desktop().left == -120 && s.desktop().top == -10
+    assert s.desktop().width() == 220 && s.desktop().height() == 100
+    s.pointer_down(point(5,5))
+    assert s.state() is .Idle
+    s.pointer_down(point(-50,15))
+    s.pointer_up(point(80,120),false)
+    check_area(s,bounds(-50,15,0,80))
+    s.pointer_down(point(-25,40))
+    assert s.state() is .Moving
+    s.pointer_move(point(-300,-80),false)
+    check_area(s,bounds(-120,-10,-70,55))
+    s.pointer_up(point(-25,40),false)
+    check_area(s,bounds(-50,15,0,80))
+}
+
+priv fn grip(handle: Handle, x: i64, y: i64, expected: Bounds) fails { std.NotFound } {
+    let s = ready()?
+    assert s.hit_test(point(x,y)) == handle
+    s.pointer_down(point(x,y))
+    assert s.state() is .Resizing
+    s.pointer_up(point(x+3,y+5),false)
+    check_area(s,expected)
+}
+
+test "four corner grips" {
+    grip(.NW,20,20,bounds(23,25,60,60))?
+    grip(.NE,60,20,bounds(20,25,63,60))?
+    grip(.SW,20,60,bounds(23,20,60,65))?
+    grip(.SE,60,60,bounds(20,20,63,65))?
+}
+
+test "four edge grips" {
+    grip(.N,40,20,bounds(20,25,60,60))?
+    grip(.S,40,60,bounds(20,20,60,65))?
+    grip(.W,20,40,bounds(23,20,60,60))?
+    grip(.E,60,40,bounds(20,20,63,60))?
+}
+
+test "square creation and constrained corner resize" {
+    let s = ready()?
+    s.pointer_down(point(90,90))
+    s.pointer_up(point(20,70),true)
+    check_area(s,bounds(20,20,90,90))
+    s.pointer_down(point(90,90))
+    s.pointer_up(point(150,50),true)
+    check_area(s,bounds(20,20,100,100))
+    s.pointer_down(point(20,20))
+    s.pointer_up(point(150,150),false)
+    check_area(s,bounds(99,99,100,100))
+}
+
+test "keyboard motion and resize clamp" {
+    let s = ready()?
+    s.key(.Left,Modifiers {})
+    s.key(.Up,Modifiers { fast: true })
+    check_area(s,bounds(19,10,59,50))
+    s.key(.Down,Modifiers { resize: true })
+    s.key(.Right,Modifiers { resize: true, fast: true })
+    check_area(s,bounds(19,10,69,51))
+    for i in 0..8 { s.key(.Left,Modifiers { resize: true, fast: true }) }
+    check_area(s,bounds(19,10,20,51))
+}
+
+test "confirm enter or double click and ignore late events" {
+    let s = ready()?
+    s.double_click(point(80,80))
+    assert s.state() is .Ready
+    s.pointer_down(point(30,30))
+    s.double_click(point(30,30))
+    s.key(.Escape,Modifiers {})
+    s.pointer_down(point(99,99))
+    assert s.state() is .Confirmed
+    check_area(s,bounds(20,20,60,60))
+    let other = ready()?
+    other.key(.Enter,Modifiers {})
+    assert other.state() is .Confirmed
+}
+
+test "escape during drag is terminal" {
+    let s = ready()?
+    s.pointer_down(point(40,40))
+    s.key(.Escape,Modifiers {})
+    s.pointer_up(point(50,50),false)
+    s.key(.Enter,Modifiers {})
+    assert s.state() is .Cancelled && s.area().is_none()
+}
+
+test "magnifier clamps both corners and preserves alpha" {
+    let b = bounds(-2,3,0,5)
+    let pixels: Vec<u8> = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+    let .Some(a) = magnifier(b,pixels,point(-2,3)) else { fail std.NotFound {} }
+    assert a.len() == 484 && a[0] == 1 && a[240] == 1 && a[243] == 4
+    assert a[244] == 5 && a[284] == 9 && a[483] == 16
+    let .Some(z) = magnifier(b,pixels,point(-1,4)) else { fail std.NotFound {} }
+    assert z[0] == 1 && z[240] == 13 && z[483] == 16
+    assert magnifier(b,[],point(0,0)).is_none()
+}

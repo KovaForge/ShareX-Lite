@@ -1,0 +1,67 @@
+namespace hotkeys
+
+test "default actions and canonical round trips" {
+    let b = defaults()
+    assert validate(b).is_ok()
+    assert format(b.capture) == "PrintScreen"
+    assert format(b.scrolling) == "Ctrl+Shift+PrintScreen"
+    assert format(b.recording) == "Shift+PrintScreen"
+    for name in ["PrintScreen","Ctrl+Shift+PrintScreen","Shift+PrintScreen","Ctrl+Alt+Shift+Super+Z","F12","Alt+0","Super+Space"] {
+        assert format(parse(name)?) == name
+    }
+}
+
+test "case aliases whitespace and order normalize" {
+    assert format(parse(" shift + pRtScN + CONTROL ")?) == "Ctrl+Shift+PrintScreen"
+    assert format(parse("cmd + option + a")?) == "Alt+Super+A"
+    assert format(parse("return")?) == "Enter"
+}
+
+test "reject malformed chords" {
+    assert parse("  ") is .Err(.Empty)
+    assert parse("Shift+Alt") is .Err(.MissingKey)
+    assert parse("Ctrl+Unknown") is .Err(.UnknownKey)
+    assert parse("F99") is .Err(.UnknownKey)
+    assert parse("Ctrl+Ctrl+A") is .Err(.RepeatedModifier)
+    assert parse("Ctrl+A+B") is .Err(.MultipleKeys)
+    for bad in ["+A","Ctrl++A","Ctrl+"] { assert parse(bad) is .Err(.EmptyPart) }
+}
+
+test "all three conflict pairs use normalized keys" {
+    let b = defaults()
+    b.scrolling = parse("print")?
+    assert validate(b) is .Err(.Conflict { first: .RegionCapture, second: .ScrollingCapture })
+    b.scrolling = parse("shift+prtsc")?
+    assert validate(b) is .Err(.Conflict { first: .ScrollingCapture, second: .VideoRecording })
+    b.capture = parse("PRINT+Shift")?
+    b.scrolling = parse("Alt+F1")?
+    assert validate(b) is .Err(.Conflict { first: .RegionCapture, second: .VideoRecording })
+}
+
+test "Linux X11 XDG portal and Hyprland" {
+    let b = defaults()
+    assert x11(b.scrolling).code == 0xff61 && x11(b.scrolling).mask == 5
+    assert wayland(b.scrolling) == "CTRL+SHIFT+Print"
+    assert hyprland(b.capture,.RegionCapture) == "bind = , Print, global, sharex-lite:region-capture"
+    assert hyprland(b.scrolling,.ScrollingCapture) == "bind = CTRLSHIFT, Print, global, sharex-lite:scrolling-capture"
+    assert hyprland(b.recording,.VideoRecording) == "bind = SHIFT, Print, global, sharex-lite:video-recording"
+    let c = parse("Win+Alt+A")?
+    assert wayland(c) == "ALT+LOGO+a"
+    assert x11(c).code == 97 && x11(c).mask == 72
+}
+
+test "Windows virtual keys and modifiers" {
+    let b = defaults()
+    assert windows(b.capture).code == 0x2c && windows(b.capture).mask == 0
+    assert windows(b.scrolling).mask == 6 && windows(b.recording).mask == 4
+    let c = windows(parse("Super+Alt+F12")?)
+    assert c.code == 0x7b && c.mask == 9
+}
+
+test "macOS F13 fallback and distinct modifier layouts" {
+    let c = macos(defaults().scrolling)
+    assert c.keycode == 105 && c.carbon == 0x1200 && c.cg_event == 0x60000
+    let a = macos(parse("Command+Option+A")?)
+    assert a.keycode == 0 && a.carbon == 0x900 && a.cg_event == 0x180000
+    assert macos(parse("F1")?).keycode == 122
+}

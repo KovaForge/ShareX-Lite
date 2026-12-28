@@ -1,0 +1,105 @@
+namespace scrolling
+
+pub struct Frame {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+pub enum StitchError { Empty, InvalidFrame, SizeMismatch, NoOverlap, InvalidOptions }
+
+@derive(Copy)
+pub struct Options {
+    pub min_overlap: u64 = 1
+    // Maximum mean absolute channel difference on any matched row.
+    pub tolerance: u8 = 0
+}
+
+priv fn valid(f: Frame) -> bool {
+    f.width > 0 && f.height > 0 && f.pixels.len() % 4 == 0 &&
+        f.pixels.len() / 4 / f.width == f.height && f.pixels.len() / 4 % f.width == 0
+}
+
+// Reject a candidate as soon as its row budget is exhausted.
+priv fn sad(a: Frame, y: u64, b: Frame, z: u64, tolerance: u8) -> Option<u64> {
+    let stride = a.width * 4
+    let limit = stride * tolerance.to_u64()
+    let sum: u64 = 0
+    for i in 0..stride {
+        let p = a.pixels[y * stride + i]
+        let q = b.pixels[z * stride + i]
+        sum += (if p > q { p - q } else { q - p }).to_u64()
+        if sum > limit { return .None }
+    }
+    .Some(sum)
+}
+
+priv fn overlap(a: Frame, b: Frame, top: u64, end: u64, options: Options) -> u64 {
+    let n = end - top - 1
+    let best: u64 = 0
+    let score = std.u64.MAX
+    while n >= options.min_overlap {
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let .Some(delta) = sad(a, end - n + i, b, top + i, options.tolerance) else { break }
+            total += delta
+            i += 1
+        }
+        if i == n {
+            if total == 0 { return n }
+            if total * 1024 / n < score {
+                best = n
+                score = total * 1024 / n
+            }
+        }
+        n -= 1
+    }
+    best
+}
+
+priv fn append_rows(mut out: Frame, f: Frame, start: u64, end: u64) {
+    let stride = f.width * 4
+    out.pixels.push_bytes(f.pixels.view_of()[start * stride..end * stride])
+    out.height += end - start
+}
+
+pub fn stitch_frames(frames: Vec<Frame>) -> Result<Frame, StitchError> {
+    stitch_with(frames, Options {})
+}
+
+// Keep stationary chrome once. A repeated frame terminates the capture.
+pub fn stitch_with(frames: Vec<Frame>, options: Options) -> Result<Frame, StitchError> {
+    if frames.is_empty() { return .Err(.Empty) }
+    if options.min_overlap == 0 { return .Err(.InvalidOptions) }
+    if !valid(frames[0]) { return .Err(.InvalidFrame) }
+    let w = frames[0].width
+    let h = frames[0].height
+    let top = h
+    let footer = h
+    let count: u64 = 1
+    for i in 1..frames.len() {
+        if frames[i].width != w || frames[i].height != h { return .Err(.SizeMismatch) }
+        if !valid(frames[i]) { return .Err(.InvalidFrame) }
+        let t: u64 = 0
+        while t < h && sad(frames[i-1], t, frames[i], t, 0).is_some() { t += 1 }
+        if t == h { break }
+        top = std.num.min(top, t)
+        let f: u64 = 0
+        while f < footer && sad(frames[i-1], h-1-f, frames[i], h-1-f, 0).is_some() { f += 1 }
+        footer = f
+        count += 1
+    }
+    if count == 1 { return .Ok(frames[0].clone()) }
+    let end = h - footer
+    let out = Frame { width: w, height: 0, pixels: [] }
+    append_rows(mut out, frames[0], 0, end)
+    for i in 1..count {
+        let n = overlap(frames[i-1], frames[i], top, end, options)
+        if n == 0 { return .Err(.NoOverlap) }
+        append_rows(mut out, frames[i], top + n, end)
+    }
+    append_rows(mut out, frames[count-1], end, h)
+    .Ok(move out)
+}

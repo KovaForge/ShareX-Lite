@@ -1,0 +1,47 @@
+namespace scrolling
+
+priv fn rows(values: Vec<u8>) -> Frame {
+    let pixels: Vec<u8> = []
+    for v in values {
+        for b in [v, 2, 3, 255, 4, v, 6, 127] { pixels.push(b) }
+    }
+    Frame { width: 2, height: values.len(), pixels: move pixels }
+}
+
+test "exact overlap preserves every channel" {
+    let f = stitch_frames([rows([1,2,3]), rows([2,3,4])])?
+    assert f.height == 4 && f.width == 2
+    assert f.pixels == rows([1,2,3,4]).pixels
+}
+
+test "sticky chrome across three variable shifts" {
+    let f = stitch_frames([rows([9,1,2,3,8]), rows([9,2,3,4,8]), rows([9,4,5,6,8])])?
+    assert f.pixels == rows([9,1,2,3,4,5,6,8]).pixels
+}
+
+test "duplicate ends capture" {
+    let f = stitch_frames([rows([1,2]), rows([1,2]), rows([5,6])])?
+    assert f.pixels == rows([1,2]).pixels
+}
+
+test "reject bad buffers and dimensions" {
+    assert stitch_frames([]) is .Err(.Empty)
+    let bad = rows([1,2])
+    bad.width = 1
+    assert stitch_frames([rows([1,2]), bad.clone()]) is .Err(.SizeMismatch)
+    assert stitch_frames([move bad]) is .Err(.InvalidFrame)
+}
+
+test "tolerance and minimum overlap" {
+    let frames: Vec<Frame> = [rows([1,20,40]), rows([21,41,60])]
+    assert stitch_frames(frames) is .Err(.NoOverlap)
+    let f = stitch_with(frames, Options { tolerance: 1, min_overlap: 2 })?
+    assert f.pixels == rows([1,20,40,60]).pixels
+    assert stitch_with(frames, Options { tolerance: 1, min_overlap: 3 }) is .Err(.NoOverlap)
+    assert stitch_with(frames, Options { min_overlap: 0 }) is .Err(.InvalidOptions)
+}
+
+test "end of scroll preserves the last distinct frame and one footer" {
+    let f = stitch_frames([rows([8,1,2,9]), rows([8,2,3,9]), rows([8,2,3,9])])?
+    assert f.pixels == rows([8,1,2,3,9]).pixels
+}

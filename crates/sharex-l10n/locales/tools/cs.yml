@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Obrázky Google"
   OCROptions_Google_Search: "Vyhledávání Google"
-  OCROptions_Google_Translate: "Překladač Google"
+  OCROptions_Google_Translate: "Otevřít text v: Překladač Google"
   OCRViewModel_New_service_name: "Název"
   OCRWindow_Close: "Zavřít"
   OCRWindow_Close_after_opening: "Po otevření zavřít"

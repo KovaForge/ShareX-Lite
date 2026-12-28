@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google תמונות"
   OCROptions_Google_Search: "חיפוש Google"
-  OCROptions_Google_Translate: "Google תרגום"
+  OCROptions_Google_Translate: "פתח טקסט ב: Google תרגום"
   OCRViewModel_New_service_name: "שם"
   OCRWindow_Close: "סגור"
   OCRWindow_Close_after_opening: "סגור לאחר הפתיחה"

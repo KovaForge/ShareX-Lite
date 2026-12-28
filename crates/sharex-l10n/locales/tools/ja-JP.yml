@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google 画像検索"
   OCROptions_Google_Search: "Google 検索"
-  OCROptions_Google_Translate: "Google 翻訳"
+  OCROptions_Google_Translate: "テキストを開く: Google 翻訳"
   OCRViewModel_New_service_name: "名前"
   OCRWindow_Close: "閉じる"
   OCRWindow_Close_after_opening: "開いた後に閉じる"

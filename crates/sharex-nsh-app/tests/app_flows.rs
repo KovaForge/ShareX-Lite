@@ -1288,6 +1288,7 @@ fn slice1a_core_image_tool_windows_open_and_operate() {
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Tools))).unwrap();
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_OCR))).unwrap();
     app.wait_for(tr(tl::OCRWindow_Copy_all)).unwrap();
+    app.wait_for("Open text in: Google Translate").unwrap();
     app.press(&format!("role:button[{}]", tr(tl::OCRWindow_Edit_services))).unwrap();
     app.wait_for(tr(tl::OCRWindow_Close_after_opening)).unwrap();
 

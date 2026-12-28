@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google Görseller"
   OCROptions_Google_Search: "Google Arama"
-  OCROptions_Google_Translate: "Google Çeviri"
+  OCROptions_Google_Translate: "Metni şurada aç: Google Çeviri"
   OCRViewModel_New_service_name: "Ad"
   OCRWindow_Close: "Kapat"
   OCRWindow_Close_after_opening: "Açtıktan sonra kapat"

@@ -529,7 +529,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google Images"
   OCROptions_Google_Search: "Google Search"
-  OCROptions_Google_Translate: "Google Translate"
+  OCROptions_Google_Translate: "Åbn tekst i: Google Translate"
   OCRViewModel_New_service_name: "Navn"
   OCRWindow_Close: "Luk"
   OCRWindow_Close_after_opening: "Luk efter åbning"

@@ -531,7 +531,7 @@ tools:
   OCROptions_DuckDuckGo: "DuckDuckGo"
   OCROptions_Google_Images: "Google Images"
   OCROptions_Google_Search: "Google Search"
-  OCROptions_Google_Translate: "Google Translate"
+  OCROptions_Google_Translate: "Open text in: Google Translate"
   OCRViewModel_New_service_name: "Name"
   OCRWindow_Close: "Close"
   OCRWindow_Close_after_opening: "Close after opening"

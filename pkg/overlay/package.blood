@@ -1,0 +1,15 @@
+/// Frozen display selection and annotation overlay.
+Package {
+    name: "overlay"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "annotations" }
+        Dep { name: "region_select" }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/overlay/*_tests.blood"] }
+        Batch { name: "overlay", include: ["pkg/overlay/*.blood"] }
+    ]
+}

@@ -1,0 +1,147 @@
+namespace overlay
+
+priv fn screen() -> Overlay fails { std.NotFound } {
+    let frame = annotations.ImageBuffer { width: 640, height: 360, pixels: Vec.filled(640*360*4,255) }
+    // Identify the first pixel of the sample crop on the negative monitor.
+    frame.pixels[(30*640+40)*4] = 19
+    let .Some(s) = create([bounds(-320,0,320,360),bounds(0,0,320,360)],move frame) else { fail std.NotFound {} }
+    move s
+}
+
+priv fn rectangle(mut s: Overlay, x: i64, y: i64, w: i64, h: i64) {
+    let _ = dispatch(mut s,.Down(point(x,y)))
+    let _ = dispatch(mut s,.Motion { at: point(x+w,y+h), shift: false })
+    let _ = dispatch(mut s,.Up { at: point(x+w,y+h), shift: false })
+}
+
+priv fn ready() -> Overlay fails { std.NotFound } {
+    let s = screen()?
+    rectangle(mut s,-280,30,160,96)
+    move s
+}
+
+priv fn click(mut s: Overlay, index: i64) -> Outcome fails { std.NotFound } {
+    let .Some(bar) = s.toolbar() else { fail std.NotFound {} }
+    let x = bar.bounds.left+index%bar.columns*bar.cell_w+bar.cell_w/2
+    let y = bar.bounds.top+index/bar.columns*bar.cell_h+bar.cell_h/2
+    let outcome = dispatch(mut s,.Down(point(x,y)))
+    let _ = dispatch(mut s,.Up { at: point(x,y), shift: false })
+    move outcome
+}
+
+test "headless frozen backdrop magnifier toolbar and preview layers" {
+    let s = screen()?
+    let images = Images { desktop: ui.ImageId { raw: 1 }, preview: ui.ImageId { raw: 2 } }
+    let first = ui.View.new<Event>(64,640.0,360.0)
+    draw(s,images,mut first)
+    assert first.node_count() >= 4 && s.toolbar().is_none()
+    let _ = dispatch(mut s,.Down(point(-280,30)))
+    let _ = dispatch(mut s,.Motion { at: point(-120,126), shift: false })
+    let selecting = ui.View.new<Event>(64,640.0,360.0)
+    draw(s,images,mut selecting)
+    assert selecting.node_count() >= 4 && s.area().is_some()
+    let _ = dispatch(mut s,.Up { at: point(-120,126), shift: false })
+    let tools = ui.View.new<Event>(64,640.0,360.0)
+    draw(s,images,mut tools)
+    assert tools.node_count() >= 4 && s.toolbar().is_some()
+    let _ = click(mut s,1)?
+    rectangle(mut s,-270,40,20,10)
+    let marked = ui.View.new<Event>(64,640.0,360.0)
+    draw(s,images,mut marked)
+    assert marked.node_count() == tools.node_count()+2
+}
+
+test "toolbar wraps inside each monitor near opposite corners" {
+    for x in [-320i64, 300] {
+        let s = screen()?
+        rectangle(mut s,x,339,20,21)
+        let .Some(bar) = s.toolbar() else { fail std.NotFound {} }
+        let left: i64 = if x < 0 { -320 } else { 0 }
+        assert bar.bounds.left >= left && bar.bounds.right <= left+320
+        assert bar.bounds.top >= 0 && bar.bounds.bottom <= 339
+        assert bar.columns == 4 && bar.cell_w > 0 && bar.cell_h > 0
+        assert click(mut s,17)? is .Confirmed { area: _, image: _, output: .Copy }
+    }
+}
+
+test "toolbar tool routing and grouped undo redo" {
+    let s = ready()?
+    let modes = [Mode.Select,Mode.Rect,Mode.Ellipse,Mode.Arrow,Mode.Line,Mode.Freehand,
+        Mode.Highlight,Mode.Text,Mode.Blur,Mode.Pixelate,Mode.Step]
+    for i in 0..11 {
+        let _ = click(mut s,i.to_i64())?
+        assert s.tool() == modes[i]
+    }
+    let _ = click(mut s,5)?
+    let _ = dispatch(mut s,.Down(point(-270,40)))
+    let _ = dispatch(mut s,.Motion { at: point(-250,40), shift: false })
+    let _ = dispatch(mut s,.Up { at: point(-250,60), shift: false })
+    assert s.count() == 1
+    let .Some(marked) = s.composite() else { fail std.NotFound {} }
+    assert marked.pixels[(10*160+20)*4] == 252 && marked.pixels[(20*160+30)*4] == 252
+    let _ = click(mut s,13)?
+    let .Some(clean) = s.composite() else { fail std.NotFound {} }
+    assert s.count() == 0 && clean.pixels[(10*160+20)*4] == 255
+    let _ = click(mut s,14)?
+    let .Some(again) = s.composite() else { fail std.NotFound {} }
+    assert again.pixels == marked.pixels
+    let _ = click(mut s,0)?
+    rectangle(mut s,-210,70,5,7)
+    let .Some(b) = s.area() else { fail std.NotFound {} }
+    assert b.left == -275 && b.top == 37 && s.count() == 1
+}
+
+test "save returns crop with marks and no overlay chrome" {
+    let s = ready()?
+    let _ = click(mut s,1)?
+    let _ = click(mut s,11)?
+    let _ = click(mut s,12)?
+    rectangle(mut s,-270,40,40,40)
+    let .Confirmed { area, image, output } = click(mut s,16)? else { fail std.NotFound {} }
+    assert output is .Save && area.left == -280 && area.top == 30
+    assert image.width == 160 && image.height == 96 && image.pixels[0] == 19
+    assert image.pixels[(13*160+20)*4+1] == 220
+    assert image.pixels[(14*160+20)*4+1] == 255
+    assert dispatch(mut s,.Action(.Confirm(.Copy))) is .Active
+}
+
+test "text input and Enter confirm" {
+    let s = ready()?
+    let _ = click(mut s,7)?
+    rectangle(mut s,-270,40,0,0)
+    let _ = dispatch(mut s,.TextInput("Hi"))
+    assert s.count() == 1
+    let .Confirmed { area: _, image, output: .Accept } = dispatch(mut s,.Key { key: .Enter, modifiers: region_select.Modifiers {} }) else { fail std.NotFound {} }
+    assert image.pixels[(10*160+10)*4] == 252
+}
+
+test "escape and toolbar cancel are terminal" {
+    let s = screen()?
+    assert dispatch(mut s,.Key { key: .Enter, modifiers: region_select.Modifiers {} }) is .Active
+    assert dispatch(mut s,.Key { key: .Escape, modifiers: region_select.Modifiers {} }) is .Cancelled
+    assert s.area().is_none()
+    let other = ready()?
+    assert click(mut other,15)? is .Cancelled
+    assert other.toolbar().is_none()
+}
+
+test "reject invalid desktop buffer" {
+    assert create([bounds(0,0,10,10)],annotations.ImageBuffer { width: 10, height: 10, pixels: [] }).is_none()
+}
+
+test "Enter commits the visible drag before pointer release" {
+    let s = ready()?
+    let _ = click(mut s,4)?
+    let _ = dispatch(mut s,.Down(point(-270,40)))
+    let _ = dispatch(mut s,.Motion { at: point(-250,40), shift: false })
+    let .Some(preview) = s.composite() else { fail std.NotFound {} }
+    let .Confirmed { area: _, image, output: .Accept } = dispatch(mut s,.Key { key: .Enter, modifiers: region_select.Modifiers {} }) else { fail std.NotFound {} }
+    assert image.pixels == preview.pixels && image.pixels[(10*160+20)*4] == 252
+}
+
+test "keyboard selection nudge and double click confirm" {
+    let s = ready()?
+    let _ = dispatch(mut s,.Key { key: .Right, modifiers: region_select.Modifiers { fast: true } })
+    let .Confirmed { area, image: _, output: .Accept } = dispatch(mut s,.DoubleClick(point(-200,60))) else { fail std.NotFound {} }
+    assert area.left == -270 && area.width() == 160
+}

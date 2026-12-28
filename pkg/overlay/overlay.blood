@@ -224,11 +224,13 @@ pub fn Overlay.composite(s: Overlay) -> Option<annotations.ImageBuffer> {
     let base = annotations.ImageBuffer { width: w, height: h, pixels: move pixels }
     if s.pending.is_empty() {
         if s.history.is_empty() { return .Some(move base) }
-        return .Some(s.doc.render(base))
+        s.doc.render_into(mut base)
+        return .Some(move base)
     }
     let preview = s.doc.clone()
     for a in s.pending { preview.add(a) }
-    .Some(preview.render(base))
+    preview.render_into(mut base)
+    .Some(move base)
 }
 
 @derive(Copy)

@@ -145,3 +145,66 @@ test "keyboard selection nudge and double click confirm" {
     let .Confirmed { area, image: _, output: .Accept } = dispatch(mut s,.DoubleClick(point(-200,60))) else { fail std.NotFound {} }
     assert area.left == -270 && area.width() == 160
 }
+
+test "composite renders committed and pending Blur Pixelate Step without mutating backdrop" {
+    let w: u64 = 640
+    let h: u64 = 360
+    let pixels: Vec<u8> = Vec.filled(w*h*4, 255)
+    for y in 0..h {
+        for x in 0..w {
+            let v: u8 = if ((x + y) % 2) == 0 { 20 } else { 230 }
+            let i = (y*w + x)*4
+            pixels[i] = v
+            pixels[i + 1] = v
+            pixels[i + 2] = v
+        }
+    }
+    let frozen_copy = pixels.clone()
+    let .Some(s) = create([bounds(0, 0, w.to_i64(), h.to_i64())], annotations.ImageBuffer { width: w, height: h, pixels: move pixels }) else { fail std.NotFound {} }
+    rectangle(mut s, 20, 20, 200, 120)
+
+    // Commit a Step badge centered at screen (50, 50) -> crop local (30, 30).
+    let _ = click(mut s, 10)?
+    rectangle(mut s, 50, 50, 0, 0)
+    assert s.count() == 1
+    let .Some(stepped) = s.composite() else { fail std.NotFound {} }
+    let badge_i = (24*200 + 30)*4
+    let digit_i = (30*200 + 30)*4
+    assert stepped.pixels[badge_i] == 252 && stepped.pixels[badge_i + 1] == 82 && stepped.pixels[badge_i + 2] == 82
+    assert stepped.pixels[digit_i] == 255 && stepped.pixels[digit_i + 1] == 255 && stepped.pixels[digit_i + 2] == 255
+    assert s.frozen.pixels == frozen_copy
+
+    // Commit a Pixelate box over screen (80, 40)..(112, 72) -> crop local (60, 20)..(92, 52).
+    let _ = click(mut s, 9)?
+    rectangle(mut s, 80, 40, 31, 31)
+    assert s.count() == 2
+
+    // Start a Blur box over screen (140, 40)..(172, 72) -> crop local (120, 20)..(152, 52), leaving it pending.
+    let _ = click(mut s, 8)?
+    let _ = dispatch(mut s, .Down(point(140, 40)))
+    let _ = dispatch(mut s, .Motion { at: point(171, 71), shift: false })
+    assert s.count() == 2
+    let .Some(preview) = s.composite() else { fail std.NotFound {} }
+
+    // Committed Step badge remains rendered.
+    assert preview.pixels[badge_i] == 252 && preview.pixels[badge_i + 1] == 82
+    assert preview.pixels[digit_i] == 255 && preview.pixels[digit_i + 1] == 255
+    // Committed Pixelate averages the 8x8 checkerboard block to 125.
+    let mos_a = (20*200 + 60)*4
+    let mos_b = (20*200 + 61)*4
+    assert preview.pixels[mos_a] == 125 && preview.pixels[mos_b] == 125
+    // Pending Blur smooths the checkerboard inside the box.
+    let blur_i = (36*200 + 136)*4
+    let blur_r = preview.pixels[blur_i]
+    assert blur_r > 100 && blur_r < 150 && blur_r == preview.pixels[blur_i + 1] && blur_r == preview.pixels[blur_i + 2]
+    // Unannotated corner pixel stays equal to the original backdrop value (20).
+    assert preview.pixels[(5*200 + 5)*4] == 20
+    assert s.frozen.pixels == frozen_copy
+
+    // Releasing the pending Blur commits the exact same composite without touching frozen pixels.
+    let _ = dispatch(mut s, .Up { at: point(171, 71), shift: false })
+    assert s.count() == 3
+    let .Some(committed) = s.composite() else { fail std.NotFound {} }
+    assert committed.pixels == preview.pixels
+    assert s.frozen.pixels == frozen_copy
+}

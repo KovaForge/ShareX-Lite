@@ -128,6 +128,7 @@ pub enum CliAction {
     RunWorkflow(String),
     OpenImageEditor(Option<PathBuf>),
     ImportCustomUploader(PathBuf),
+    ImportImageEffect(PathBuf),
     UploadFile(PathBuf),
     ShowMainWindow,
 }
@@ -181,6 +182,15 @@ pub fn parse_args(args: &[String]) -> (Vec<CliAction>, bool) {
                         }
                     }
                 }
+                "imageeffect" | "image-effect" => {
+                    if let Some(target) = args.get(i + 1) {
+                        i += 1;
+                        let path = PathBuf::from(target);
+                        if crate::image_effects_browser::is_sxie_path(&path) && path.exists() {
+                            actions.push(CliAction::ImportImageEffect(path));
+                        }
+                    }
+                }
                 _ => {
                     if let Some(job) = HotkeyType::from_name(name) {
                         actions.push(CliAction::RunJob(job));
@@ -192,6 +202,8 @@ pub fn parse_args(args: &[String]) -> (Vec<CliAction>, bool) {
             if path.exists() {
                 if crate::store::is_sxcu_path(&path) {
                     actions.push(CliAction::ImportCustomUploader(path));
+                } else if crate::image_effects_browser::is_sxie_path(&path) {
+                    actions.push(CliAction::ImportImageEffect(path));
                 } else {
                     actions.push(CliAction::UploadFile(path));
                 }
@@ -232,6 +244,9 @@ pub(crate) fn dispatch_action(store: AppStore, action: CliAction) {
         }
         CliAction::ImportCustomUploader(path) => {
             store.request_import_custom_uploader(&path);
+        }
+        CliAction::ImportImageEffect(path) => {
+            store.import_image_effect_file(&path);
         }
         CliAction::UploadFile(path) => {
             store.upload_files_batch(vec![path], sharex_core::settings::TaskSettings::default());
@@ -411,5 +426,25 @@ mod tests {
         let taken = take_startup().expect("startup state should remain available");
         assert!(taken.silent);
         assert!(!peek_silent());
+    }
+
+    #[test]
+    fn parse_args_recognizes_sxie_positional_and_flag() {
+        let dir = std::env::temp_dir().join(format!("sharex-cli-sxie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Demo.sxie");
+        std::fs::write(&file, b"placeholder").unwrap();
+
+        let (actions, _) = parse_args(&[file.to_string_lossy().into_owned()]);
+        assert_eq!(actions, vec![CliAction::ImportImageEffect(file.clone())]);
+
+        let (actions_flag, _) = parse_args(&[
+            "-ImageEffect".to_owned(),
+            file.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(actions_flag, vec![CliAction::ImportImageEffect(file)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

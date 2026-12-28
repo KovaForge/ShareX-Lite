@@ -216,6 +216,8 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
         }
     };
 
+    let last_presets_rev = signal(tools.image_effects_presets_rev.get_untracked());
+
     tool_window(
         "image-effects-window",
         dynamic_title,
@@ -229,6 +231,30 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
         },
         move || {
             let _ = tools.image_effects_rev.get();
+            let cur_presets_rev = tools.image_effects_presets_rev.get();
+            if cur_presets_rev != last_presets_rev.get_untracked() {
+                last_presets_rev.set(cur_presets_rev);
+                let cfg = crate::store_settings::load_app_config();
+                let img_cfg = cfg.default_task_settings.image();
+                let mut presets = img_cfg.image_effect_presets;
+                if presets.is_empty() {
+                    presets = fx::default_presets();
+                }
+                if presets.is_empty() {
+                    presets.push(ImageEffectPreset::default());
+                }
+                let sel = (img_cfg.selected_image_effect_preset.max(0) as usize)
+                    .min(presets.len() - 1);
+                let eff = (!presets[sel].effects.is_empty()).then_some(0);
+                state.set(EffectsState {
+                    presets,
+                    selected_preset: Some(sel),
+                    selected_effect: eff,
+                });
+                open_gradient_prop.set(None);
+                validation_error.set(String::new());
+                refresh_preview();
+            }
             if let Some(init_img) = tools.image_effects_initial_image.get_untracked() {
                 tools.image_effects_initial_image.set(None);
                 source_img.set(init_img);
@@ -743,6 +769,75 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
                         } else {
                             status.set("No image on clipboard.".to_owned());
                         }
+                    },
+                ))
+                .child(tool_btn(
+                    t,
+                    Some(i::FOLDER_OPEN),
+                    tr(s::ImageEffectsWindow_Import_package),
+                    ActionVariant::Secondary,
+                    || true,
+                    move || {
+                        let picked = crate::file_dialog_compat::pick_paths(
+                            crate::file_dialog_compat::OpenDialog::files()
+                                .filter(FileFilter::new(
+                                    tr(s::ImageEffectPackagerWindow_File_type),
+                                    ["sxie"],
+                                ))
+                                .title(tr(s::ImageEffectsWindow_Import_package).to_owned()),
+                        );
+                        spawn(async move {
+                            if let Ok(Some(paths)) = picked.await
+                                && let Some(path) = paths.into_iter().next()
+                            {
+                                let eff_dir = crate::image_effects_browser::effects_folder();
+                                let mut outcome = Err("Import did not run.".to_owned());
+                                state.update(|m| {
+                                    outcome = crate::image_effects_browser::import_sxie_file(
+                                        &path,
+                                        &mut m.presets,
+                                        &eff_dir,
+                                        crate::image_effects_browser::DuplicatePolicy::AddUnique,
+                                    );
+                                    if let Ok(
+                                        crate::image_effects_browser::ImportOutcome::Added { index, .. }
+                                        | crate::image_effects_browser::ImportOutcome::AlreadyLoaded { index, .. },
+                                    ) = &outcome
+                                    {
+                                        m.select_preset(*index);
+                                    }
+                                });
+                                match outcome {
+                                    Ok(crate::image_effects_browser::ImportOutcome::Added { name, .. })
+                                    | Ok(crate::image_effects_browser::ImportOutcome::AlreadyLoaded { name, .. }) => {
+                                        open_gradient_prop.set(None);
+                                        validation_error.set(String::new());
+                                        persist_presets();
+                                        refresh_preview();
+                                        status.set(
+                                            tr(s::ImageEffectsWindow_Imported_preset)
+                                                .replace("{0}", &name),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        status.set(
+                                            tr(s::ImageEffectsWindow_Import_failed)
+                                                .replace("{0}", &err),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    },
+                ))
+                .child(tool_btn(
+                    t,
+                    Some(i::SEARCH),
+                    tr(s::ImageEffectsWindow_Browse_effects),
+                    ActionVariant::Secondary,
+                    || true,
+                    move || {
+                        tools.image_effects_browser_open.set(true);
                     },
                 ))
                 .child(tool_btn(

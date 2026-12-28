@@ -3617,10 +3617,13 @@ impl AppStore {
 
     pub fn upload_dropped_paths(&self, paths: Vec<PathBuf>, links: Vec<String>) {
         let mut sxcu_paths = Vec::new();
+        let mut sxie_paths = Vec::new();
         let mut upload_paths = Vec::new();
         for p in paths {
             if is_sxcu_path(&p) {
                 sxcu_paths.push(p);
+            } else if crate::image_effects_browser::is_sxie_path(&p) {
+                sxie_paths.push(p);
             } else {
                 upload_paths.push(p);
             }
@@ -3628,12 +3631,39 @@ impl AppStore {
         if let Some(first_sxcu) = sxcu_paths.into_iter().next() {
             self.request_import_custom_uploader(&first_sxcu);
         }
+        if let Some(first_sxie) = sxie_paths.into_iter().next() {
+            self.import_image_effect_file(&first_sxie);
+        }
         let task = self.default_task_settings();
         if !upload_paths.is_empty() {
             self.upload_files_batch(upload_paths, task.clone());
         }
         for link in links {
             self.shorten_url_value(link, task.clone());
+        }
+    }
+
+    /// Imports a local `.sxie` image effect package via the shared importer, saves it, and opens Image Effects.
+    pub fn import_image_effect_file(&self, path: &std::path::Path) {
+        use crate::image_effects_browser::{DuplicatePolicy, ImportOutcome, import_sxie_into_config};
+        match import_sxie_into_config(path, DuplicatePolicy::AddUnique) {
+            Ok(ImportOutcome::Added { index, name })
+            | Ok(ImportOutcome::AlreadyLoaded { index, name }) => {
+                self.selected_image_effect_preset.set(index as i32);
+                self.tools.image_effects_presets_rev.update(|n| *n += 1);
+                self.open_tool(ActiveTool::ImageEffects);
+                self.status_line.set(
+                    sharex_l10n::tr(sharex_l10n::image_effects::ImageEffectsWindow_Imported_preset)
+                        .replace("{0}", &name),
+                );
+            }
+            Err(err) => {
+                log::error!("importing image effect {} failed: {err}", path.display());
+                self.status_line.set(
+                    sharex_l10n::tr(sharex_l10n::image_effects::ImageEffectsWindow_Import_failed)
+                        .replace("{0}", &err),
+                );
+            }
         }
     }
 

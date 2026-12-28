@@ -1,0 +1,5 @@
+namespace ui_shell
+
+test "scaffold_smoke" {
+    assert(placeholder())
+}

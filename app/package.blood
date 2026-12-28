@@ -1,0 +1,21 @@
+/// ShareX-Lite single-app executable: CLI router and unified desktop window.
+Package {
+    name: "sharex_lite"
+    version: "0.1.0"
+    src: "."
+    entry: "sharex_lite.main"
+    deps: [
+        Dep { name: "settings", caps: [.Env, .Fs] }
+        Dep { name: "storage", caps: [.Clock, .Env, .Fs] }
+        Dep { name: "clipboard", caps: [.Env, .Fs, .Process] }
+        Dep { name: "history", caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "capture", caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "ui_shell", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["app/*_tests.blood"] }
+        Batch { name: "sharex_lite", include: ["app/*.blood"] }
+    ]
+}

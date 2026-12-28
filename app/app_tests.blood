@@ -1,0 +1,5 @@
+namespace sharex_lite
+
+test "scaffold_smoke" {
+    assert(main() == 0u8)
+}

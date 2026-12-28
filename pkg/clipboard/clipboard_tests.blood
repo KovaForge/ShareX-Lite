@@ -1,0 +1,5 @@
+namespace clipboard
+
+test "scaffold_smoke" {
+    assert(placeholder())
+}

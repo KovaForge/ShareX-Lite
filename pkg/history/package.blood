@@ -1,0 +1,13 @@
+/// SQLite-backed capture and recording history store.
+Package {
+    name: "history"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/history/*_tests.blood"] }
+        Batch { name: "history", include: ["pkg/history/*.blood"] }
+    ]
+}

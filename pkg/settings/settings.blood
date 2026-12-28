@@ -1,0 +1,5 @@
+namespace settings
+
+pub fn placeholder() -> bool {
+    true
+}

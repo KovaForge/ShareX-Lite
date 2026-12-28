@@ -1,0 +1,11 @@
+/// Capture file naming, output folder resolution, and collision-safe atomic file writes.
+Package {
+    name: "storage"
+    src: "."
+    caps: [.Clock, .Env, .Fs]
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/storage/*_tests.blood"] }
+        Batch { name: "storage", include: ["pkg/storage/*.blood"] }
+    ]
+}

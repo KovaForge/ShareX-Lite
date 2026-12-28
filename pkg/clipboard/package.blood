@@ -1,0 +1,11 @@
+/// Cross-platform clipboard service for text, file paths, and PNG images.
+Package {
+    name: "clipboard"
+    src: "."
+    caps: [.Env, .Fs, .Process]
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/clipboard/*_tests.blood"] }
+        Batch { name: "clipboard", include: ["pkg/clipboard/*.blood"] }
+    ]
+}

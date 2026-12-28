@@ -1,0 +1,5 @@
+namespace capture
+
+pub fn placeholder() -> bool {
+    true
+}

@@ -1,0 +1,5 @@
+namespace settings
+
+test "scaffold_smoke" {
+    assert(placeholder())
+}

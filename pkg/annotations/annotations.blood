@@ -50,6 +50,16 @@ pub struct AnnotationDoc {
 
 pub fn AnnotationDoc.new() -> AnnotationDoc { AnnotationDoc {} }
 
+pub fn AnnotationDoc.len(doc: AnnotationDoc) -> u64 { doc.items.len() }
+
+pub fn AnnotationDoc.get(doc: AnnotationDoc, index: u64) -> Option<Annotation> {
+    doc.items.get_cloned(index)
+}
+
+pub fn AnnotationDoc.can_undo(doc: AnnotationDoc) -> bool { !doc.past.is_empty() }
+
+pub fn AnnotationDoc.can_redo(doc: AnnotationDoc) -> bool { !doc.future.is_empty() }
+
 pub fn AnnotationDoc.add(mut doc: AnnotationDoc, item: Annotation) {
     doc.future.clear()
     doc.past.push(.Add(item))
@@ -180,15 +190,22 @@ priv fn bounds(a: Annotation, image: ImageBuffer) -> Bounds {
 
 // Straight RGBA source-over, including partially transparent destinations.
 priv fn blend(mut pixels: Vec<u8>, i: u64, c: Color) {
-    let src = c.a.to_u64() * 255
-    if src == 0 { return }
-    let dst = pixels[i+3].to_u64() * (255 - c.a.to_u64())
-    let alpha = src + dst
-    let rgb = [c.r, c.g, c.b]
-    for k in 0..3 {
-        pixels[i+k] = ((rgb[k].to_u64()*src + pixels[i+k].to_u64()*dst + alpha/2)/alpha).to_u8()
+    if c.a == 0 { return }
+    if c.a == 255 {
+        pixels[i] = c.r
+        pixels[i + 1] = c.g
+        pixels[i + 2] = c.b
+        pixels[i + 3] = 255
+        return
     }
-    pixels[i+3] = ((alpha + 127) / 255).to_u8()
+    let src = c.a.to_u64() * 255
+    let dst = pixels[i + 3].to_u64() * (255 - c.a.to_u64())
+    let alpha = src + dst
+    let half = alpha / 2
+    pixels[i] = ((c.r.to_u64() * src + pixels[i].to_u64() * dst + half) / alpha).to_u8()
+    pixels[i + 1] = ((c.g.to_u64() * src + pixels[i + 1].to_u64() * dst + half) / alpha).to_u8()
+    pixels[i + 2] = ((c.b.to_u64() * src + pixels[i + 2].to_u64() * dst + half) / alpha).to_u8()
+    pixels[i + 3] = ((alpha + 127) / 255).to_u8()
 }
 
 priv fn mosaic(mut image: ImageBuffer, b: Bounds, size: u64) {
@@ -199,12 +216,13 @@ priv fn mosaic(mut image: ImageBuffer, b: Bounds, size: u64) {
         while left < b.right {
             let right = std.num.min(left + size, b.right)
             let count = (bottom-top)*(right-left)
+            let half = count / 2
             for k in 0..4 {
                 let sum: u64 = 0
                 for y in top..bottom {
                     for x in left..right { sum += image.pixels[(y*image.width+x)*4+k].to_u64() }
                 }
-                let value = (sum/count).to_u8()
+                let value = ((sum + half) / count).to_u8()
                 for y in top..bottom {
                     for x in left..right { image.pixels[(y*image.width+x)*4+k] = value }
                 }
@@ -218,6 +236,7 @@ priv fn mosaic(mut image: ImageBuffer, b: Bounds, size: u64) {
 // Sliding sums avoid rescanning the box for each pixel. Reuse one channel
 // of scratch space and round only after both axes have been accumulated.
 priv fn blur(mut image: ImageBuffer, b: Bounds, r: u64) {
+    if r == 0 { return }
     let w = b.right - b.left
     let h = b.bottom - b.top
     let rows: Vec<u32> = Vec.filled(w*h, 0)
@@ -240,7 +259,7 @@ priv fn blur(mut image: ImageBuffer, b: Bounds, r: u64) {
                 if y+r < h { sum += rows[(y+r)*w+x].to_u64() }
                 if y > r { sum -= rows[(y-r-1)*w+x].to_u64() }
                 let count = cols * (std.num.min(y+r+1,h) - (y - std.num.min(y,r)))
-                image.pixels[((b.top+y)*image.width+b.left+x)*4+k] = (sum/count).to_u8()
+                image.pixels[((b.top+y)*image.width+b.left+x)*4+k] = ((sum + count / 2) / count).to_u8()
             }
         }
     }
@@ -267,6 +286,36 @@ priv fn digit(a: Annotation, x: i64, y: i64) -> bool {
     (bits >> row.to_u8()) & 1 == 1
 }
 
+priv fn draw_hollow_rect(mut image: ImageBuffer, a: Annotation, b: Bounds, ink: Color) {
+    let s = std.num.max(a.stroke, 1).to_i64()
+    let ax = a.x.to_i64()
+    let ay = a.y.to_i64()
+    let aw = a.width.to_i64()
+    let ah = a.height.to_i64()
+    let top_end = std.num.min(b.bottom, std.num.max(b.top.to_i64(), ay + s).to_u64())
+    let bot_start = std.num.max(top_end, std.num.min(b.bottom.to_i64(), std.num.max(0, ay + ah - s)).to_u64())
+    let left_end = std.num.min(b.right, std.num.max(b.left.to_i64(), ax + s).to_u64())
+    let right_start = std.num.max(left_end, std.num.min(b.right.to_i64(), std.num.max(0, ax + aw - s)).to_u64())
+    for y in b.top..top_end {
+        for x in b.left..b.right {
+            blend(mut image.pixels, (y * image.width + x) * 4, ink)
+        }
+    }
+    for y in bot_start..b.bottom {
+        for x in b.left..b.right {
+            blend(mut image.pixels, (y * image.width + x) * 4, ink)
+        }
+    }
+    for y in top_end..bot_start {
+        for x in b.left..left_end {
+            blend(mut image.pixels, (y * image.width + x) * 4, ink)
+        }
+        for x in right_start..b.right {
+            blend(mut image.pixels, (y * image.width + x) * 4, ink)
+        }
+    }
+}
+
 priv fn draw(mut image: ImageBuffer, a: Annotation) {
     if !(a.tool is .Line || a.tool is .Arrow) && (a.width <= 0 || a.height <= 0) { return }
     let b = bounds(a, image)
@@ -275,6 +324,7 @@ priv fn draw(mut image: ImageBuffer, a: Annotation) {
     if a.tool is .Blur { return blur(mut image, b, a.size.to_u64()) }
     let ink = a.color
     if a.tool is .Highlight { ink.a = ink.a / 2 }
+    if a.tool is .Rect && !a.filled { return draw_hollow_rect(mut image, a, b, ink) }
     for y in b.top..b.bottom {
         for x in b.left..b.right {
             let dx = x.to_i64() - a.x.to_i64()
@@ -290,11 +340,15 @@ priv fn draw(mut image: ImageBuffer, a: Annotation) {
     }
 }
 
-pub fn AnnotationDoc.render(doc: AnnotationDoc, base: ImageBuffer) -> ImageBuffer {
-    let image = base.clone()
+pub fn AnnotationDoc.render_into(doc: AnnotationDoc, mut image: ImageBuffer) {
     let len = image.pixels.len()
     if image.width == 0 || len%4 != 0 || len/4/image.width != image.height ||
-        len/4%image.width != 0 { return move image }
+        len/4%image.width != 0 { return }
     for item in doc.items { draw(mut image, item) }
+}
+
+pub fn AnnotationDoc.render(doc: AnnotationDoc, base: ImageBuffer) -> ImageBuffer {
+    let image = base.clone()
+    doc.render_into(mut image)
     move image
 }

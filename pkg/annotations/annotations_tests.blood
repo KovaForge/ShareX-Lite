@@ -131,3 +131,65 @@ test "diagonal endpoints and overflow-safe moves" {
     assert !doc.move_by(0,2147483647,0)
     assert alpha(doc.render(blank(5,4)),4,3) == 255
 }
+
+test "opaque fast path, zero-radius blur, rounding, and hollow rect corners" {
+    let base = ImageBuffer { width: 2, height: 1, pixels: [10, 20, 30, 128, 40, 50, 60, 0] }
+    let opaque = Annotation { tool: .Rect, x: 0, y: 0, width: 2, height: 1, filled: true,
+        color: Color { r: 90, g: 120, b: 150, a: 255 } }
+    let expected: Vec<u8> = [90, 120, 150, 255, 90, 120, 150, 255]
+    assert paint(opaque, base).pixels == expected
+
+    // Zero-radius blur is a no-op.
+    let blur_input = blank(4, 4)
+    blur_input.pixels[0] = 123
+    blur_input.pixels[20] = 77
+    let noop_blur = Annotation { tool: .Blur, x: 0, y: 0, width: 4, height: 4, size: 0 }
+    assert paint(noop_blur, blur_input).pixels == blur_input.pixels
+
+    // Rounding check: 2 / 3 rounds to 1 (not 0).
+    let round_base = blank(2, 1)
+    round_base.pixels[0] = 3
+    let mosaic_round = Annotation { tool: .Pixelate, x: 0, y: 0, width: 2, height: 1, size: 2 }
+    assert paint(mosaic_round, round_base).pixels[0] == 2
+
+    // Hollow semi-transparent rect must blend each corner pixel exactly once.
+    let corner_base = blank(5, 5)
+    let hollow = Annotation { tool: .Rect, x: 0, y: 0, width: 5, height: 5, filled: false, stroke: 2,
+        color: Color { r: 200, g: 0, b: 0, a: 128 } }
+    let rendered = paint(hollow, corner_base)
+    assert alpha(rendered, 0, 0) == 128
+    assert alpha(rendered, 4, 4) == 128
+    assert alpha(rendered, 2, 2) == 0
+}
+
+test "render_into updates buffer in place and accessors reflect history" {
+    let doc = AnnotationDoc.new()
+    assert doc.len() == 0
+    assert doc.get(0).is_none()
+    assert !doc.can_undo() && !doc.can_redo()
+
+    let item = Annotation { tool: .Rect, x: 1, y: 1, width: 2, height: 2, filled: true,
+        color: Color { r: 10, g: 200, b: 30, a: 255 } }
+    doc.add(item)
+    assert doc.len() == 1
+    assert doc.get(0) is .Some(Annotation { x: 1, y: 1, .. })
+    assert doc.get(1).is_none()
+    assert doc.can_undo() && !doc.can_redo()
+
+    assert doc.undo()
+    assert doc.len() == 0
+    assert !doc.can_undo() && doc.can_redo()
+
+    assert doc.redo()
+    assert doc.len() == 1
+    assert doc.can_undo() && !doc.can_redo()
+
+    let target = blank(4, 4)
+    doc.render_into(mut target)
+    assert alpha(target, 1, 1) == 255
+    assert alpha(target, 0, 0) == 0
+
+    let bad = ImageBuffer { width: 4, height: 4, pixels: [1, 2, 3] }
+    doc.render_into(mut bad)
+    assert bad.pixels.len() == 3
+}

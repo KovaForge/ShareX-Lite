@@ -1,5 +1,12 @@
 namespace recording
 
+// Stage 3 performance note (Performance Gate):
+// - Windows DesktopDuplication (`ddagrab`) paired with `Nvenc` currently forces
+//   a GPU -> CPU -> GPU round-trip via `hwdownload,format=bgra,format=yuv420p`;
+//   revisit zero-copy D3D11/CUDA surface handoff before live benchmarking.
+// - Wayland capture records an intermediate lossless `ffv1` `.mkv` temp file
+//   before transcoding MP4; track disk write bandwidth and stop latency.
+
 @derive(Copy)
 pub enum Target { X11, Wayland, Windows, DesktopDuplication, MacOS }
 @derive(Copy)
@@ -105,7 +112,8 @@ priv fn input(mut args: Vec<str>, c: Config, r: Region) -> str {
         .MacOS => {
             pair(mut args, "-f", "avfoundation")
             pair(mut args, "-framerate", "${c.fps}")
-            pair(mut args, "-i", "${c.screen}:${c.audio}")
+            let audio_sel = if c.audio.is_empty() { "none" } else { c.audio }
+            pair(mut args, "-i", "${c.screen}:$audio_sel")
             filter = "crop=${r.width}:${r.height}:${r.x}:${r.y},"
         },
         .X11 | .Windows => {
@@ -156,6 +164,7 @@ priv fn mp4(mut args: Vec<str>, c: Config, filter: str) {
         }
     }
     if c.audio.is_empty() { args.push("-an") } else { pair(mut args, "-c:a", "aac") }
+    pair(mut args, "-movflags", "+faststart")
     args.push(c.output.clone())
 }
 

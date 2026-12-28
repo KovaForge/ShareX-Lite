@@ -21,21 +21,72 @@ priv fn valid(f: Frame) -> bool {
         f.pixels.len() / 4 / f.width == f.height && f.pixels.len() / 4 % f.width == 0
 }
 
+// Precompute 64-bit FNV-1a hash per row for O(W*H) exact-match rejection.
+@overflow(wrap)
+priv fn row_hash(f: Frame, y: u64) -> u64 {
+    let stride = f.width * 4
+    let base = y * stride
+    let h: u64 = 14695981039346656037
+    for i in 0..stride {
+        h ^= f.pixels[base + i].to_u64()
+        h *= 1099511628211
+    }
+    h
+}
+
+priv fn frame_row_hashes(f: Frame) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.with_capacity(f.height)
+    for y in 0..f.height {
+        hashes.push(row_hash(f, y))
+    }
+    move hashes
+}
+
+// Sparse sample lower bound: if sampled byte diffs alone exceed limit, full SAD must too.
+priv fn sparse_rejects(a: Frame, y: u64, b: Frame, z: u64, limit: u64) -> bool {
+    let stride = a.width * 4
+    if stride <= 32 { return false }
+    let step = stride / 16
+    let off_a = y * stride
+    let off_b = z * stride
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < stride {
+        let p = a.pixels[off_a + i]
+        let q = b.pixels[off_b + i]
+        sum += (if p > q { p - q } else { q - p }).to_u64()
+        if sum > limit { return true }
+        i += step
+    }
+    false
+}
+
 // Reject a candidate as soon as its row budget is exhausted.
 priv fn sad(a: Frame, y: u64, b: Frame, z: u64, tolerance: u8) -> Option<u64> {
     let stride = a.width * 4
     let limit = stride * tolerance.to_u64()
+    if tolerance > 0 && sparse_rejects(a, y, b, z, limit) { return .None }
+    let off_a = y * stride
+    let off_b = z * stride
     let sum: u64 = 0
     for i in 0..stride {
-        let p = a.pixels[y * stride + i]
-        let q = b.pixels[z * stride + i]
+        let p = a.pixels[off_a + i]
+        let q = b.pixels[off_b + i]
         sum += (if p > q { p - q } else { q - p }).to_u64()
         if sum > limit { return .None }
     }
     .Some(sum)
 }
 
-priv fn overlap(a: Frame, b: Frame, top: u64, end: u64, options: Options) -> u64 {
+priv fn overlap(
+    a: Frame,
+    hashes_a: Vec<u64>,
+    b: Frame,
+    hashes_b: Vec<u64>,
+    top: u64,
+    end: u64,
+    options: Options,
+) -> u64 {
     let n = end - top - 1
     let best: u64 = 0
     let score = std.u64.MAX
@@ -43,7 +94,10 @@ priv fn overlap(a: Frame, b: Frame, top: u64, end: u64, options: Options) -> u64
         let total: u64 = 0
         let i: u64 = 0
         while i < n {
-            let .Some(delta) = sad(a, end - n + i, b, top + i, options.tolerance) else { break }
+            let ra = end - n + i
+            let rb = top + i
+            if options.tolerance == 0 && hashes_a[ra] != hashes_b[rb] { break }
+            let .Some(delta) = sad(a, ra, b, rb, options.tolerance) else { break }
             total += delta
             i += 1
         }
@@ -93,12 +147,22 @@ pub fn stitch_with(frames: Vec<Frame>, options: Options) -> Result<Frame, Stitch
     }
     if count == 1 { return .Ok(frames[0].clone()) }
     let end = h - footer
-    let out = Frame { width: w, height: 0, pixels: [] }
+    let all_hashes: Vec<Vec<u64>> = Vec.with_capacity(count)
+    for i in 0..count {
+        all_hashes.push(frame_row_hashes(frames[i]))
+    }
+    let overlaps: Vec<u64> = Vec.with_capacity(count - 1)
+    let total_height = end + (h - end)
+    for i in 1..count {
+        let n = overlap(frames[i-1], all_hashes[i-1], frames[i], all_hashes[i], top, end, options)
+        if n == 0 { return .Err(.NoOverlap) }
+        overlaps.push(n)
+        total_height += end - (top + n)
+    }
+    let out = Frame { width: w, height: 0, pixels: Vec.with_capacity(w * 4 * total_height) }
     append_rows(mut out, frames[0], 0, end)
     for i in 1..count {
-        let n = overlap(frames[i-1], frames[i], top, end, options)
-        if n == 0 { return .Err(.NoOverlap) }
-        append_rows(mut out, frames[i], top + n, end)
+        append_rows(mut out, frames[i], top + overlaps[i-1], end)
     }
     append_rows(mut out, frames[count-1], end, h)
     .Ok(move out)

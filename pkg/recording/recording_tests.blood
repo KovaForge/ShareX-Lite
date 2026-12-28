@@ -11,7 +11,7 @@ test "X11 software MP4 arguments" {
     let p = plan(c)?
     let expected: Vec<str> = ["-n", "-f", "x11grab", "-framerate", "60", "-video_size", "640x480",
         "-i", ":0.0+7,9", "-vf", "format=yuv420p", "-pix_fmt", "yuv420p", "-c:v", "libx264",
-        "-crf", "17", "-an", "my clip.mp4"]
+        "-crf", "17", "-an", "-movflags", "+faststart", "my clip.mp4"]
     assert p.capture.args == expected
     assert p.after_stop.is_empty() && p.temporary.is_empty()
 }
@@ -39,6 +39,13 @@ test "macOS crop and audio index" {
     assert p.capture.args.contains("avfoundation") && p.capture.args.contains("2:1")
     assert p.capture.args.contains("crop=640:480:7:9,format=yuv420p")
     assert p.capture.args.contains("h264_videotoolbox")
+    assert p.capture.args.contains("-movflags") && p.capture.args.contains("+faststart")
+
+    c.screen = 0
+    c.audio = ""
+    let video_only = plan(c)?
+    assert video_only.capture.args.contains("0:none")
+    assert video_only.capture.args.contains("-an")
 }
 
 test "Wayland records once then uploads NV12 to VAAPI" {

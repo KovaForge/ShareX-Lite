@@ -45,3 +45,39 @@ test "end of scroll preserves the last distinct frame and one footer" {
     let f = stitch_frames([rows([8,1,2,9]), rows([8,2,3,9]), rows([8,2,3,9])])?
     assert f.pixels == rows([8,1,2,3,9]).pixels
 }
+
+priv fn wide_stripe_frame(width: u64, start_row: u64, height: u64, jitter: u8) -> Frame {
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for r in 0..height {
+        let row_id = start_row + r
+        let in_uniform = row_id >= 16 && row_id < 80
+        let base_v: u8 = if in_uniform { 120 } else { ((row_id * 17) % 251).to_u8() }
+        let v: u8 = if base_v + jitter > 255 { 255 } else { base_v + jitter }
+        for x in 0..width {
+            let tag: u8 = if in_uniform { ((row_id + x) % 3).to_u8() } else { (x % 251).to_u8() }
+            pixels.push(v)
+            pixels.push(tag)
+            pixels.push(((row_id * 7 + x) % 253).to_u8())
+            pixels.push(255)
+        }
+    }
+    Frame { width, height, pixels: move pixels }
+}
+
+test "taller uniform-region scroll matches exact and tolerant paths" {
+    let w: u64 = 32
+    let h: u64 = 128
+    let shift: u64 = 24
+    let f0 = wide_stripe_frame(w, 0, h, 0)
+    let f1 = wide_stripe_frame(w, shift, h, 0)
+    let expected = wide_stripe_frame(w, 0, h + shift, 0)
+
+    let exact = stitch_frames([f0.clone(), f1])?
+    assert exact.width == w && exact.height == h + shift
+    assert exact.pixels == expected.pixels
+
+    let f1_noisy = wide_stripe_frame(w, shift, h, 1)
+    let tolerant = stitch_with([move f0, move f1_noisy], Options { min_overlap: 16, tolerance: 1 })?
+    assert tolerant.width == w && tolerant.height == h + shift
+    assert tolerant.pixels.len() == expected.pixels.len()
+}

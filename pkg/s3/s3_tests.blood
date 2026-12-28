@@ -87,3 +87,37 @@ test "path style signs bucket port and empty body" {
         assert p.headers.get("Authorization")?.ends_with("Signature=03a7e33fe7ba8c33af712fccb19824178bf78f309732aed62f40a8d90b718777")
     }
 }
+
+test "FIPS 180 multi-block SHA256 and RFC 4231 case 6 long key" {
+    let msg = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    assert std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(msg))) == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+
+    let long_key: Vec<u8> = Vec.filled(131, 0xaa)
+    let data = "Test Using Larger Than Block-Size Key - Hash Key First"
+    assert std.enc.hex_32(mac(long_key, data)) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "encode_key rejects leading and empty path segments" {
+    let c = config()
+    c.prefix = ""
+    assert destination(c, "/clip.gif") is .Err(.InvalidKey)
+    assert destination(c, "a//clip.gif") is .Err(.InvalidKey)
+    c.prefix = "/screens"
+    assert destination(c, "clip.gif") is .Err(.InvalidKey)
+    c.prefix = "screens//sub"
+    assert destination(c, "clip.gif") is .Err(.InvalidKey)
+}
+
+test "sign_put_typed sorts content-type header and rejects control chars" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "TESTID")
+        std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "example-test-value")
+        let body = std.bytes.of_str("abc")
+        let utc = "20260102T030405Z"
+        let p = sign_put_typed(config(), "a b.png", "image/png", body, utc)?
+        assert p.headers.get("content-type")? == "image/png"
+        assert p.headers.get("Authorization")? == "AWS4-HMAC-SHA256 Credential=TESTID/20260102/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=35efdbfdb1616660daf7357e3d92bac81a3f33470b486079d9904a31e3877cdb"
+        assert sign_put_typed(config(), "a b.png", "image/png\r\nX-Evil: 1", body, utc) is .Err(.InvalidContentType)
+        assert sign_put_typed(config(), "a b.png", "image/png\n", body, utc) is .Err(.InvalidContentType)
+    }
+}

@@ -1,5 +1,8 @@
 namespace s3
 
+// Note: Blood's `std.crypto` is pre-alpha and unaudited. Stage 3 upload
+// transport must use OS TLS rather than Blood's `pkg/tls`.
+
 // Endpoints and public domains are HTTPS origins. The public origin maps
 // directly to the bucket root. Keys and prefixes are raw UTF-8, never pre-encoded.
 pub struct Config {
@@ -12,7 +15,7 @@ pub struct Config {
 }
 
 @derive(Copy)
-pub enum Error { InvalidBucket, InvalidRegion, InvalidEndpoint, InvalidKey, InvalidDate, MissingCredentials, InvalidCredentials }
+pub enum Error { InvalidBucket, InvalidRegion, InvalidEndpoint, InvalidKey, InvalidDate, MissingCredentials, InvalidCredentials, InvalidContentType }
 
 pub struct Destination {
     pub host: str
@@ -62,9 +65,9 @@ priv fn authority(url: str) -> Result<str, Error> {
 }
 
 priv fn encode_key(key: str) -> Result<str, Error> {
-    if key.is_empty() || key.len() > 1024 { return .Err(.InvalidKey) }
+    if key.is_empty() || key.len() > 1024 || key.starts_with("/") { return .Err(.InvalidKey) }
     for part in key.split("/") {
-        if part == "." || part == ".." { return .Err(.InvalidKey) }
+        if part.is_empty() || part == "." || part == ".." { return .Err(.InvalidKey) }
     }
     let out = std.bytes.Bytes.new()
     for i in 0..key.len() {
@@ -136,10 +139,38 @@ priv fn signature(secret: str, date: str, c: Config, message: str) -> str {
     move result
 }
 
+priv fn valid_content_type(ct: str) -> bool {
+    for i in 0..ct.len() {
+        let b = ct.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn sort_keys(mut keys: Vec<str>) {
+    for i in 1..keys.len() {
+        let j = i
+        while j > 0 && keys[j - 1] > keys[j] {
+            let tmp = keys[j - 1].clone()
+            keys[j - 1] = keys[j].clone()
+            keys[j] = move tmp
+            j -= 1
+        }
+    }
+}
+
 // Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
-pub fn sign_put(c: Config, name: str, payload: [u8], utc: str) -> Result<SignedPut, Error> needs { std.sys.Env } {
+// Non-empty `content_type` is included and signed as the `content-type` header.
+pub fn sign_put_typed(
+    c: Config,
+    name: str,
+    content_type: str,
+    payload: [u8],
+    utc: str,
+) -> Result<SignedPut, Error> needs { std.sys.Env } {
     let dest = destination(c, name)?
     if !timestamp(utc) { return .Err(.InvalidDate) }
+    if !valid_content_type(content_type) { return .Err(.InvalidContentType) }
     let .Some(id) = std.sys.Env.var_non_empty("SHAREX_S3_ACCESS_KEY_ID") else { return .Err(.MissingCredentials) }
     let .Some(secret) = std.sys.Env.var_non_empty("SHAREX_S3_SECRET_ACCESS_KEY") else { return .Err(.MissingCredentials) }
     let token = std.sys.Env.var("SHAREX_S3_SESSION_TOKEN") ?? ""
@@ -151,11 +182,17 @@ pub fn sign_put(c: Config, name: str, payload: [u8], utc: str) -> Result<SignedP
     headers.insert("host", dest.host.clone())
     headers.insert("x-amz-content-sha256", hash.clone())
     headers.insert("x-amz-date", utc.clone())
+    if !content_type.is_empty() { headers.insert("content-type", content_type.clone()) }
     if !token.is_empty() { headers.insert("x-amz-security-token", token.clone()) }
-    // Map preserves insertion order. Keep header names sorted.
+    // Sort signed header names explicitly regardless of Map insertion order.
+    let sorted_keys: Vec<str> = []
+    for key in headers.keys_view() {
+        sorted_keys.push(key.clone())
+    }
+    sort_keys(mut sorted_keys)
     let names = ""
     let block = ""
-    for key in headers.keys_view() {
+    for key in sorted_keys {
         if !names.is_empty() { names.push(";") }
         names.push(key)
         let value = headers.get(key) ?? return .Err(.InvalidCredentials)
@@ -169,4 +206,9 @@ pub fn sign_put(c: Config, name: str, payload: [u8], utc: str) -> Result<SignedP
     let sig = signature(secret, day, c, message)
     headers.insert("Authorization", "AWS4-HMAC-SHA256 Credential=$id/$scope, SignedHeaders=$names, Signature=$sig")
     .Ok(SignedPut { destination: move dest, headers: move headers })
+}
+
+// Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
+pub fn sign_put(c: Config, name: str, payload: [u8], utc: str) -> Result<SignedPut, Error> needs { std.sys.Env } {
+    sign_put_typed(c, name, "", payload, utc)
 }

@@ -1,0 +1,143 @@
+namespace ui_shell
+
+priv fn sample_config() -> ShellConfig {
+    let items: Vec<HistoryItem> = [
+        HistoryItem {
+            id: 1,
+            title: "Desktop region",
+            kind_label: "Region",
+            timestamp_label: "2026-12-29 07:00",
+            file_path: "/tmp/captures/region_1.png",
+            dimensions_label: "640x360",
+            remote_url: "https://example.invalid/region_1.png",
+        },
+        HistoryItem {
+            id: 2,
+            title: "Long page",
+            kind_label: "Scrolling",
+            timestamp_label: "2026-12-29 07:05",
+            file_path: "/tmp/captures/scroll_2.png",
+            dimensions_label: "800x2400",
+            remote_url: "",
+        },
+        HistoryItem {
+            id: 3,
+            title: "Window clip",
+            kind_label: "Video MP4",
+            timestamp_label: "2026-12-29 07:10",
+            file_path: "/tmp/captures/clip_3.mp4",
+            dimensions_label: "1280x720",
+            remote_url: "",
+        },
+        HistoryItem {
+            id: 4,
+            title: "Demo loop",
+            kind_label: "Video GIF",
+            timestamp_label: "2026-12-29 07:12",
+            file_path: "/tmp/captures/loop_4.gif",
+            dimensions_label: "480x270",
+            remote_url: "",
+        },
+    ]
+    ShellConfig {
+        version: "0.1.0",
+        save_folder: "/tmp/captures",
+        copy_to_clipboard: true,
+        s3_enabled: false,
+        s3_bucket: "",
+        region_hotkey: "PrintScreen",
+        scrolling_hotkey: "Ctrl+Shift+PrintScreen",
+        record_hotkey: "Shift+PrintScreen",
+        items,
+    }
+}
+
+test "new_state initializes defaults and selects first item" {
+    let s = new_state(sample_config())
+    assert s.panel is .History
+    assert s.filter is .All
+    assert s.selected_id is .Some(1)
+    assert s.status_text == "Ready | 4 captures"
+
+    let empty = new_state(ShellConfig {
+        version: "0.1.0",
+        save_folder: "",
+        copy_to_clipboard: false,
+        s3_enabled: false,
+        s3_bucket: "",
+        region_hotkey: "PrintScreen",
+        scrolling_hotkey: "Ctrl+Shift+PrintScreen",
+        record_hotkey: "Shift+PrintScreen",
+        items: [],
+    })
+    assert empty.selected_id is .None
+    assert empty.status_text == "Ready"
+}
+
+test "filter tabs partition images and videos cleanly" {
+    let s = new_state(sample_config())
+    assert filtered_items(s).len() == 4
+
+    let _ = update_state(mut s, .SetFilter { tab: .Images })
+    let images = filtered_items(s)
+    assert images.len() == 2
+    assert images[0].id == 1
+    assert images[1].id == 2
+
+    let _ = update_state(mut s, .SetFilter { tab: .Videos })
+    let videos = filtered_items(s)
+    assert videos.len() == 2
+    assert videos[0].id == 3
+    assert videos[1].id == 4
+
+    let _ = update_state(mut s, .SetFilter { tab: .All })
+    assert filtered_indices(s).len() == 4
+}
+
+test "panel switching, selection, and actions update state" {
+    let s = new_state(sample_config())
+
+    assert update_state(mut s, .ShowPanel { tab: .Settings }) is .None
+    assert s.panel is .Settings
+
+    assert update_state(mut s, .ToggleCopyToClipboard) is .ClipboardToggled { enabled: false }
+    assert !s.config.copy_to_clipboard
+
+    assert update_state(mut s, .OpenSaveFolder) is .OpenFolder { path: "/tmp/captures" }
+    assert update_state(mut s, .SelectItem { id: 3 }) is .ItemSelected { id: 3 }
+    assert s.selected_id is .Some(3)
+
+    assert update_state(mut s, .TriggerRegionCapture) is .RegionCapture
+    assert update_state(mut s, .TriggerScrollingCapture) is .ScrollingCapture
+    assert update_state(mut s, .TriggerRecord) is .Record
+
+    assert update_state(mut s, .ShowPanel { tab: .History }) is .None
+    assert s.panel is .History
+}
+
+test "headless draw renders history, empty, and settings views" {
+    let s = new_state(sample_config())
+    let v_hist = ui.View.new<Msg>(64, 920.0, 620.0)
+    draw(s, mut v_hist)
+    assert v_hist.node_count() > 10
+
+    let _ = update_state(mut s, .ShowPanel { tab: .Settings })
+    let v_set = ui.View.new<Msg>(64, 920.0, 620.0)
+    draw(s, mut v_set)
+    assert v_set.node_count() > 8
+
+    let empty = new_state(ShellConfig {
+        version: "0.1.0",
+        save_folder: "/tmp/captures",
+        copy_to_clipboard: true,
+        s3_enabled: true,
+        s3_bucket: "demo-bucket",
+        region_hotkey: "PrintScreen",
+        scrolling_hotkey: "Ctrl+Shift+PrintScreen",
+        record_hotkey: "Shift+PrintScreen",
+        items: [],
+    })
+    let v_empty = ui.View.new<Msg>(64, 920.0, 620.0)
+    draw(empty, mut v_empty)
+    assert v_empty.node_count() > 8
+}

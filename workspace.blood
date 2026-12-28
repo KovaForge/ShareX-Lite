@@ -1,0 +1,4 @@
+/// ShareX-Lite: single-app screen capture and recording workspace in Blood.
+Workspace {
+    members: ["app", "pkg/*"]
+}

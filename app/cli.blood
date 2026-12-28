@@ -1,0 +1,585 @@
+/// Command-line interface parsing and execution for ShareX-Lite.
+namespace sharex_lite
+
+pub const VERSION: str = "0.1.0"
+
+/// Parsed CLI command for ShareX-Lite.
+@derive(std.Eq, std.Show)
+pub enum Command {
+    Version
+    Help
+    Ui { config_path: str, db_path: str }
+    Status { config_path: str, db_path: str }
+    Capture {
+        demo: bool
+        width: u64
+        height: u64
+        output_dir: str
+        config_path: str
+        db_path: str
+        no_clipboard: bool
+        r#region: Option<capture.Rect>
+    }
+    History {
+        limit: u64
+        query: str
+        kind: Option<history.CaptureKind>
+        db_path: str
+    }
+    SettingsShow { config_path: str }
+    SettingsSetFolder { folder: str, config_path: str }
+    SettingsSetHotkey { action: str, combo: str, config_path: str }
+}
+
+/// CLI argument parsing errors.
+@derive(std.Eq, std.Show)
+pub enum ParseError {
+    UnknownCommand { name: str }
+    MissingValue { flag: str }
+    InvalidValue { flag: str, value: str, detail: str }
+    UnexpectedArg { value: str }
+}
+
+/// Formats a parse error as a concise English message.
+pub fn ParseError.message(err: ParseError) -> str {
+    match err {
+        .UnknownCommand { name } => "unknown command '$name' (run 'sharex-lite --help')"
+        .MissingValue { flag } => "missing value for '$flag'"
+        .InvalidValue { flag, value, detail } => "invalid value '$value' for '$flag': $detail"
+        .UnexpectedArg { value } => "unexpected argument '$value' (run 'sharex-lite --help')"
+    }
+}
+
+/// Returns the CLI usage help text.
+pub fn help_text() -> str {
+    "ShareX-Lite $VERSION (Blood)\n\nUsage:\n  sharex-lite [ui] [--config PATH] [--db PATH]\n  sharex-lite --version | -V\n  sharex-lite --help | -h\n  sharex-lite status [--config PATH] [--db PATH]\n  sharex-lite capture [--demo] [--width N] [--height N] [--region X,Y,W,H]\n                      [--output DIR] [--config PATH] [--db PATH] [--no-clipboard]\n  sharex-lite history [--limit N] [--search TEXT] [--kind region|scrolling|gif|mp4]\n                      [--db PATH]\n  sharex-lite settings [show] [--config PATH]\n  sharex-lite settings set-folder <DIR> [--config PATH]\n  sharex-lite settings set-hotkey <region|scrolling|record> <COMBO> [--config PATH]\n"
+}
+
+priv fn parse_u64_flag(flag: str, value: str) -> u64 fails { ParseError } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } => fail .InvalidValue { flag: flag.clone(), value: value.clone(), detail: "expected positive integer" }
+        std.Overflow { .. } => fail .InvalidValue { flag: flag.clone(), value: value.clone(), detail: "integer overflow" }
+    }
+}
+
+priv fn parse_region_spec(flag: str, value: str) -> capture.Rect fails { ParseError } {
+    let parts = value.split(",")
+    if parts.len() != 4 {
+        fail .InvalidValue { flag: flag.clone(), value: value.clone(), detail: "expected X,Y,W,H" }
+    }
+    let x = parse_u64_flag(flag, parts[0].trim())?
+    let y = parse_u64_flag(flag, parts[1].trim())?
+    let width = parse_u64_flag(flag, parts[2].trim())?
+    let height = parse_u64_flag(flag, parts[3].trim())?
+    if width == 0 || height == 0 {
+        fail .InvalidValue { flag: flag.clone(), value: value.clone(), detail: "width and height must be > 0" }
+    }
+    capture.Rect { x, y, width, height }
+}
+
+priv fn parse_capture_kind(flag: str, value: str) -> history.CaptureKind fails { ParseError } {
+    match value {
+        "region" => .Region
+        "scrolling" => .Scrolling
+        "gif" => .VideoGif
+        "video_gif" => .VideoGif
+        "mp4" => .VideoMp4
+        "video_mp4" => .VideoMp4
+        _ => fail .InvalidValue { flag: flag.clone(), value: value.clone(), detail: "expected region, scrolling, gif, or mp4" }
+    }
+}
+
+priv fn next_arg(args: [str], i: u64, flag: str) -> str fails { ParseError } {
+    if i + 1 >= args.len() {
+        fail .MissingValue { flag: flag.clone() }
+    }
+    args[i + 1].clone()
+}
+
+/// Parses command-line arguments (excluding program name) into a `Command`.
+pub fn parse_args(args: [str]) -> Command fails { ParseError } {
+    if args.len() == 0 {
+        return .Ui { config_path: "", db_path: "" }
+    }
+    let head = args[0]
+    if head == "--version" || head == "-V" || head == "version" {
+        return .Version
+    }
+    if head == "--help" || head == "-h" || head == "help" {
+        return .Help
+    }
+    if head == "ui" || head == "status" {
+        let is_ui = head == "ui"
+        let config_path = ""
+        let db_path = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--config" {
+                config_path = next_arg(args, i, "--config")?
+                i += 2
+            } else if a == "--db" {
+                db_path = next_arg(args, i, "--db")?
+                i += 2
+            } else {
+                fail .UnexpectedArg { value: a.clone() }
+            }
+        }
+        if is_ui {
+            return .Ui { config_path, db_path }
+        }
+        return .Status { config_path, db_path }
+    }
+    if head == "capture" {
+        let demo = false
+        let width: u64 = 640
+        let height: u64 = 360
+        let output_dir = ""
+        let config_path = ""
+        let db_path = ""
+        let no_clipboard = false
+        let r#region: Option<capture.Rect> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--demo" {
+                demo = true
+                i += 1
+            } else if a == "--no-clipboard" {
+                no_clipboard = true
+                i += 1
+            } else if a == "--output" || a == "-o" {
+                output_dir = next_arg(args, i, a)?
+                i += 2
+            } else if a == "--config" {
+                config_path = next_arg(args, i, "--config")?
+                i += 2
+            } else if a == "--db" {
+                db_path = next_arg(args, i, "--db")?
+                i += 2
+            } else if a == "--width" {
+                let raw = next_arg(args, i, "--width")?
+                width = parse_u64_flag("--width", raw)?
+                i += 2
+            } else if a == "--height" {
+                let raw = next_arg(args, i, "--height")?
+                height = parse_u64_flag("--height", raw)?
+                i += 2
+            } else if a == "--region" {
+                let raw = next_arg(args, i, "--region")?
+                r#region = .Some(parse_region_spec("--region", raw)?)
+                i += 2
+            } else {
+                fail .UnexpectedArg { value: a.clone() }
+            }
+        }
+        return .Capture { demo, width, height, output_dir, config_path, db_path, no_clipboard, r#region }
+    }
+    if head == "history" {
+        let limit: u64 = 20
+        let query = ""
+        let kind: Option<history.CaptureKind> = .None
+        let db_path = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--limit" {
+                let raw = next_arg(args, i, "--limit")?
+                limit = parse_u64_flag("--limit", raw)?
+                i += 2
+            } else if a == "--search" {
+                query = next_arg(args, i, "--search")?
+                i += 2
+            } else if a == "--kind" {
+                let raw = next_arg(args, i, "--kind")?
+                kind = .Some(parse_capture_kind("--kind", raw)?)
+                i += 2
+            } else if a == "--db" {
+                db_path = next_arg(args, i, "--db")?
+                i += 2
+            } else {
+                fail .UnexpectedArg { value: a.clone() }
+            }
+        }
+        return .History { limit, query, kind, db_path }
+    }
+    if head == "settings" {
+        if args.len() == 1 {
+            return .SettingsShow { config_path: "" }
+        }
+        let sub = args[1]
+        if sub == "show" || sub == "--config" {
+            let config_path = ""
+            let i: u64 = if sub == "show" { 2 } else { 1 }
+            while i < args.len() {
+                let a = args[i]
+                if a == "--config" {
+                    config_path = next_arg(args, i, "--config")?
+                    i += 2
+                } else {
+                    fail .UnexpectedArg { value: a.clone() }
+                }
+            }
+            return .SettingsShow { config_path }
+        }
+        if sub == "set-folder" {
+            if args.len() < 3 {
+                fail .MissingValue { flag: "set-folder" }
+            }
+            let folder = args[2].clone()
+            let config_path = ""
+            let i: u64 = 3
+            while i < args.len() {
+                let a = args[i]
+                if a == "--config" {
+                    config_path = next_arg(args, i, "--config")?
+                    i += 2
+                } else {
+                    fail .UnexpectedArg { value: a.clone() }
+                }
+            }
+            return .SettingsSetFolder { folder, config_path }
+        }
+        if sub == "set-hotkey" {
+            if args.len() < 4 {
+                fail .MissingValue { flag: "set-hotkey" }
+            }
+            let action = args[2].clone()
+            let combo = args[3].clone()
+            if action != "region" && action != "scrolling" && action != "record" {
+                fail .InvalidValue { flag: "set-hotkey", value: action, detail: "expected region, scrolling, or record" }
+            }
+            let config_path = ""
+            let i: u64 = 4
+            while i < args.len() {
+                let a = args[i]
+                if a == "--config" {
+                    config_path = next_arg(args, i, "--config")?
+                    i += 2
+                } else {
+                    fail .UnexpectedArg { value: a.clone() }
+                }
+            }
+            return .SettingsSetHotkey { action, combo, config_path }
+        }
+        fail .UnknownCommand { name: "settings $sub" }
+    }
+    fail .UnknownCommand { name: head.clone() }
+}
+
+/// Resolves the effective settings file path from an optional override.
+pub fn resolve_config_path(override_path: str) -> str needs { std.sys.Env } {
+    if !override_path.trim().is_empty() {
+        return override_path.trim()
+    }
+    settings.default_config_path()
+}
+
+/// Resolves the effective history database path from an optional override.
+pub fn resolve_db_path(override_path: str) -> str needs { std.sys.Env } {
+    if !override_path.trim().is_empty() {
+        return override_path.trim()
+    }
+    let default_cfg = settings.default_config_path()
+    let parent_opt: Option<str> = (try std.path.parent(default_cfg)).ok()
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        return std.path.join(dir, "history.db")
+    }
+    "sharex-lite-history.db"
+}
+
+/// Loads settings and fills an empty `save_folder` with the platform default.
+pub fn load_effective_settings(config_path: str) -> settings.Settings needs { std.sys.Env, std.sys.Fs } fails { settings.Error } {
+    let loaded = settings.load(config_path)?
+    if loaded.save_folder.trim().is_empty() {
+        loaded.save_folder = settings.default_save_folder()
+    }
+    loaded
+}
+
+priv fn write_out_text(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+        }
+    }
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let line = "$text\n"
+    write_out_text(line)
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $text")
+}
+
+priv fn kind_display(k: history.CaptureKind) -> str {
+    match k {
+        .Region => "Region"
+        .Scrolling => "Scrolling"
+        .VideoGif => "GIF"
+        .VideoMp4 => "MP4"
+    }
+}
+
+priv fn file_basename(path: str) -> str {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0 {
+        let b = bytes[i - 1]
+        if b == '/' || b == '\\' {
+            return std.text.from_utf8_slice(bytes[i..bytes.len()]) ?? path.clone()
+        }
+        i -= 1
+    }
+    path.clone()
+}
+
+priv fn strip_png_ext(name: str) -> str {
+    if name.ends_with(".png") && name.len() > 4 {
+        let bytes: [u8] = name
+        return std.text.from_utf8_slice(bytes[0..(bytes.len() - 4)]) ?? name.clone()
+    }
+    name.clone()
+}
+
+/// Builds a `ui_shell.ShellConfig` from loaded settings and recent history rows.
+pub fn build_shell_config(
+    config: settings.Settings,
+    entries: [history.Entry],
+) -> ui_shell.ShellConfig {
+    let items: Vec<ui_shell.HistoryItem> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        items.push(ui_shell.HistoryItem {
+            id: e.id,
+            title: file_basename(e.file_path),
+            kind_label: kind_display(e.kind),
+            timestamp_label: "${e.created_at}",
+            file_path: e.file_path.clone(),
+            dimensions_label: "${e.width}x${e.height}",
+            remote_url: e.remote_url.clone(),
+        })
+    }
+    ui_shell.ShellConfig {
+        version: VERSION,
+        save_folder: config.save_folder.clone(),
+        copy_to_clipboard: config.copy_image_to_clipboard,
+        s3_enabled: config.s3.enabled,
+        s3_bucket: config.s3.bucket.clone(),
+        region_hotkey: config.hotkeys.r#region.clone(),
+        scrolling_hotkey: config.hotkeys.scrolling.clone(),
+        record_hotkey: config.hotkeys.record.clone(),
+        items,
+    }
+}
+
+/// Executes a non-UI `Command` and returns the process exit status.
+pub fn exec_command(
+    cmd: Command,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match cmd {
+        .Version => {
+            write_line("sharex-lite $VERSION")
+            0u8
+        }
+        .Help => {
+            write_out_text(help_text())
+            0u8
+        }
+        .Ui { .. } => 0u8
+        .Status { config_path, db_path } => {
+            let config_file = resolve_config_path(config_path)
+            let hist_file = resolve_db_path(db_path)
+            let loaded = load_effective_settings(config_file) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            history.init(hist_file) catch {
+                e => {
+                    write_err(history.Error.message(e))
+                    return 1u8
+                }
+            }
+            let total = history.count(hist_file) catch {
+                e => {
+                    write_err(history.Error.message(e))
+                    return 1u8
+                }
+            }
+            let s3_state = if loaded.s3.enabled { "enabled (${loaded.s3.bucket})" } else { "disabled" }
+            let clip_state = if loaded.copy_image_to_clipboard { "enabled" } else { "disabled" }
+            write_line("ShareX-Lite $VERSION")
+            write_line("Config:      $config_file")
+            write_line("History DB:  $hist_file ($total captures)")
+            write_line("Save folder: ${loaded.save_folder}")
+            write_line("Clipboard:   $clip_state")
+            write_line("S3 upload:   $s3_state")
+            write_line("Hotkeys:     region=${loaded.hotkeys.r#region}, scrolling=${loaded.hotkeys.scrolling}, record=${loaded.hotkeys.record}")
+            0u8
+        }
+        .Capture { demo, width, height, output_dir, config_path, db_path, no_clipboard, r#region } => {
+            let config_file = resolve_config_path(config_path)
+            let hist_file = resolve_db_path(db_path)
+            let loaded = load_effective_settings(config_file) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            let target_dir = if !output_dir.trim().is_empty() {
+                output_dir.trim()
+            } else {
+                loaded.save_folder.clone()
+            }
+            let captured = if demo {
+                capture.generate_demo_png(width, height) catch {
+                    e => {
+                        write_err(capture.Error.message(e))
+                        return 1u8
+                    }
+                }
+            } else {
+                capture.capture_screen_to_png(r#region, "") catch {
+                    e => {
+                        write_err(capture.Error.message(e))
+                        return 1u8
+                    }
+                }
+            }
+            let ts = storage.now_timestamp()
+            let formatted = storage.format_filename(loaded.filename_pattern, ts, "ShareX-Lite", "png")
+            let stem = strip_png_ext(formatted)
+            let saved_path = storage.save_bytes_atomic(target_dir, stem, "png", captured.png_bytes) catch {
+                e => {
+                    write_err(storage.Error.message(e))
+                    return 1u8
+                }
+            }
+            if !no_clipboard && loaded.copy_image_to_clipboard {
+                clipboard.copy_png_file(saved_path) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("warning: clipboard copy skipped: ${clipboard.Error.message(e)}")
+                    }
+                }
+            }
+            history.init(hist_file) catch {
+                e => {
+                    write_err(history.Error.message(e))
+                    return 1u8
+                }
+            }
+            let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+            let _ = history.add(
+                hist_file,
+                history.NewEntry {
+                    created_at: now_secs,
+                    kind: .Region,
+                    file_path: saved_path.clone(),
+                    width: captured.width,
+                    height: captured.height,
+                    byte_size: captured.png_bytes.len(),
+                    remote_url: "",
+                },
+            ) catch {
+                e => {
+                    write_err(history.Error.message(e))
+                    return 1u8
+                }
+            }
+            write_line("$saved_path")
+            0u8
+        }
+        .History { limit, query, kind, db_path } => {
+            let hist_file = resolve_db_path(db_path)
+            history.init(hist_file) catch {
+                e => {
+                    write_err(history.Error.message(e))
+                    return 1u8
+                }
+            }
+            let entries = if !query.trim().is_empty() || kind.is_some() {
+                history.search(hist_file, query, kind, limit) catch {
+                    e => {
+                        write_err(history.Error.message(e))
+                        return 1u8
+                    }
+                }
+            } else {
+                history.list(hist_file, limit) catch {
+                    e => {
+                        write_err(history.Error.message(e))
+                        return 1u8
+                    }
+                }
+            }
+            if entries.is_empty() {
+                write_line("No captures recorded yet.")
+                return 0u8
+            }
+            for i in 0..entries.len() {
+                let e = entries[i]
+                let k = kind_display(e.kind)
+                write_line("#${e.id}  [$k]  ${e.width}x${e.height}  ${e.byte_size}B  ${e.file_path}")
+            }
+            0u8
+        }
+        .SettingsShow { config_path } => {
+            let config_file = resolve_config_path(config_path)
+            let loaded = load_effective_settings(config_file) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            write_line(std.json.encode_pretty(loaded))
+            0u8
+        }
+        .SettingsSetFolder { folder, config_path } => {
+            let config_file = resolve_config_path(config_path)
+            let loaded = load_effective_settings(config_file) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            loaded.save_folder = folder.trim()
+            settings.save(config_file, loaded) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            write_line("Updated save_folder to ${loaded.save_folder}")
+            0u8
+        }
+        .SettingsSetHotkey { action, combo, config_path } => {
+            let config_file = resolve_config_path(config_path)
+            let loaded = load_effective_settings(config_file) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            let clean = combo.trim()
+            if action == "region" {
+                loaded.hotkeys.r#region = clean.clone()
+            } else if action == "scrolling" {
+                loaded.hotkeys.scrolling = clean.clone()
+            } else {
+                loaded.hotkeys.record = clean.clone()
+            }
+            settings.save(config_file, loaded) catch {
+                e => {
+                    write_err(settings.Error.message(e))
+                    return 1u8
+                }
+            }
+            write_line("Updated hotkey '$action' to $clean")
+            0u8
+        }
+    }
+}

@@ -1,0 +1,14 @@
+/// Unified ShareX-Lite main window state, view, and update loop.
+Package {
+    name: "ui_shell"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui_shell/*_tests.blood"] }
+        Batch { name: "ui_shell", include: ["pkg/ui_shell/*.blood"] }
+    ]
+}

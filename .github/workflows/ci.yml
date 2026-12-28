@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (Blood 0.0.25)
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_CC: clang-19
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+
+      - name: Install Clang 19 and Linux UI libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libdbus-1-dev \
+            libharfbuzz-dev \
+            libfreetype-dev \
+            libfontconfig1-dev
+
+      - name: Install Blood 0.0.25 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          install_dir="$HOME/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "$tmp/$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          echo "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check workspace
+        run: blood check
+
+      - name: Lint workspace
+        run: blood lint
+
+      - name: Run unit tests
+        run: blood test
+
+      - name: Build sharex-lite binary
+        run: |
+          mkdir -p build
+          blood build sharex_lite.main -o build/sharex-lite
+
+      - name: Smoke test sharex-lite binary
+        run: |
+          ./build/sharex-lite --version
+          ./build/sharex-lite capture --demo --output /tmp/ci-captures --config /tmp/ci-captures/settings.json --db /tmp/ci-captures/history.db --no-clipboard
+          ./build/sharex-lite status --config /tmp/ci-captures/settings.json --db /tmp/ci-captures/history.db
+          ./build/sharex-lite history --limit 5 --db /tmp/ci-captures/history.db
+          ls -lh /tmp/ci-captures

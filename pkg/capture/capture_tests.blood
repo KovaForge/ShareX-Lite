@@ -1,0 +1,89 @@
+namespace capture
+
+test "generate_demo_png round-trips valid PNG signature and dimensions" {
+    let cap = generate_demo_png(160, 96)?
+    assert cap.width == 160
+    assert cap.height == 96
+    assert cap.png_bytes.len() > 33
+
+    let dims = png_dimensions(cap.png_bytes)
+    assert dims is .Some(Dimensions { width: 160, height: 96 })
+
+    // Verify PNG decodes cleanly via the Blood image package as well.
+    let decoded = image.decode(cap.png_bytes, image.Caps.default())?
+    assert decoded.w == 160
+    assert decoded.h == 96
+}
+
+test "generate_demo_png rejects zero or oversized dimensions" {
+    let zero_w: Result<CapturedImage, Error> = try {
+        .Ok(generate_demo_png(0, 64)?)
+    } catch { err => .Err(err) }
+    assert zero_w is .Err(.InvalidDimensions { width: 0, height: 64 })
+
+    let zero_h: Result<CapturedImage, Error> = try {
+        .Ok(generate_demo_png(64, 0)?)
+    } catch { err => .Err(err) }
+    assert zero_h is .Err(.InvalidDimensions { width: 64, height: 0 })
+
+    let huge: Result<CapturedImage, Error> = try {
+        .Ok(generate_demo_png(9000, 100)?)
+    } catch { err => .Err(err) }
+    assert huge is .Err(.InvalidDimensions { width: 9000, height: 100 })
+}
+
+test "png_dimensions rejects invalid or truncated inputs" {
+    assert png_dimensions(b"") is .None
+    assert png_dimensions(b"not a png at all") is .None
+    assert png_dimensions(b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR") is .None
+
+    // Valid signature but wrong chunk type.
+    let bad_chunk: Vec<u8> = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'X', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    assert png_dimensions(bad_chunk) is .None
+
+    // Valid signature and IHDR type but zero width.
+    let zero_dim: Vec<u8> = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    assert png_dimensions(zero_dim) is .None
+}
+
+test "format_grim_geometry formats coordinates and dimensions" {
+    let r = Rect { x: 120, y: 48, width: 640, height: 360 }
+    assert format_grim_geometry(r) == "120,48 640x360"
+}
+
+test "build_capture_command routes Linux Wayland, X11, and macOS cleanly" {
+    let r = Rect { x: 10, y: 20, width: 300, height: 200 }
+
+    let (wl_prog, wl_args) = build_capture_command(.Linux, "wayland-1", ":0", .Some(r), "/tmp/out.png")?
+    assert wl_prog == "grim"
+    assert wl_args.len() == 3
+    assert wl_args[0] == "-g"
+    assert wl_args[1] == "10,20 300x200"
+    assert wl_args[2] == "/tmp/out.png"
+
+    let (x_prog, x_args) = build_capture_command(.Linux, "", ":0", .Some(r), "/tmp/out.png")?
+    assert x_prog == "import"
+    assert x_args[0] == "-window"
+    assert x_args[3] == "300x200+10+20"
+
+    let (mac_prog, mac_args) = build_capture_command(.MacOs, "", "", .Some(r), "/tmp/out.png")?
+    assert mac_prog == "screencapture"
+    assert mac_args[0] == "-x"
+    assert mac_args[1] == "-R"
+    assert mac_args[2] == "10,20,300,200"
+
+    let win: Result<(str, Vec<str>), Error> = try {
+        .Ok(build_capture_command(.Windows, "", "", .None, "out.png")?)
+    } catch { err => .Err(err) }
+    assert win is .Err(.UnsupportedPlatform { os: .Windows })
+}

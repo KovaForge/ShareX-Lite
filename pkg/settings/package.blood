@@ -1,0 +1,11 @@
+/// ShareX-Lite settings model, defaults, validation, and JSON persistence.
+Package {
+    name: "settings"
+    src: "."
+    caps: [.Env, .Fs]
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/settings/*_tests.blood"] }
+        Batch { name: "settings", include: ["pkg/settings/*.blood"] }
+    ]
+}

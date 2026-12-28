@@ -1,0 +1,99 @@
+namespace history
+
+test "kind_string_round_trip" {
+    assert kind_from_str(kind_to_str(.Region)) == .Some(.Region)
+    assert kind_from_str(kind_to_str(.Scrolling)) == .Some(.Scrolling)
+    assert kind_from_str(kind_to_str(.VideoGif)) == .Some(.VideoGif)
+    assert kind_from_str(kind_to_str(.VideoMp4)) == .Some(.VideoMp4)
+    assert kind_from_str("unknown") == .None
+}
+
+test "init_add_list_search_delete_and_count" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("nested/history.db")?
+
+        init(db_path)?
+        init(db_path)?
+        assert count(db_path)? == 0
+
+        let id1 = add(db_path, NewEntry {
+            created_at: 100,
+            kind: .Region,
+            file_path: "/captures/alpha_shot.png",
+            width: 800,
+            height: 600,
+            byte_size: 4096,
+            remote_url: "https://cdn.example.test/alpha.png",
+        })?
+        let id2 = add(db_path, NewEntry {
+            created_at: 200,
+            kind: .Scrolling,
+            file_path: "/captures/page_100%_long.png",
+            width: 1024,
+            height: 3200,
+            byte_size: 9000,
+            remote_url: "",
+        })?
+        let id3 = add(db_path, NewEntry {
+            created_at: 200,
+            kind: .VideoMp4,
+            file_path: "/captures/demo_clip.mp4",
+            width: 1920,
+            height: 1080,
+            byte_size: 50000,
+            remote_url: "https://cdn.example.test/demo.mp4",
+        })?
+
+        assert id1 != id2
+        assert id2 != id3
+        assert count(db_path)? == 3
+
+        let all = list(db_path, 10)?
+        assert all.len() == 3
+        assert all[0].id == id3
+        assert all[1].id == id2
+        assert all[2].id == id1
+        assert all[0].kind == .VideoMp4
+        assert all[0].width == 1920
+        assert all[0].height == 1080
+        assert all[0].byte_size == 50000
+        assert all[0].remote_url == "https://cdn.example.test/demo.mp4"
+        assert !all[0].favorite
+
+        let top2 = list(db_path, 2)?
+        assert top2.len() == 2
+        assert top2[0].id == id3
+        assert top2[1].id == id2
+
+        assert list(db_path, 0)?.is_empty()
+
+        let by_query = search(db_path, "ALPHA", .None, 10)?
+        assert by_query.len() == 1
+        assert by_query[0].id == id1
+
+        let by_url = search(db_path, "demo.mp4", .None, 10)?
+        assert by_url.len() == 1
+        assert by_url[0].id == id3
+
+        let by_kind = search(db_path, "", .Some(.Scrolling), 10)?
+        assert by_kind.len() == 1
+        assert by_kind[0].id == id2
+
+        let by_both = search(db_path, "demo", .Some(.Region), 10)?
+        assert by_both.is_empty()
+
+        let escaped_pct = search(db_path, "100%", .None, 10)?
+        assert escaped_pct.len() == 1
+        assert escaped_pct[0].id == id2
+
+        let escaped_us = search(db_path, "alpha_shot", .None, 10)?
+        assert escaped_us.len() == 1
+        assert escaped_us[0].id == id1
+
+        assert delete(db_path, id2)?
+        assert !delete(db_path, id2)?
+        assert count(db_path)? == 2
+    }
+}

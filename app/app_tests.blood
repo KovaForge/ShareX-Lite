@@ -1,0 +1,135 @@
+namespace sharex_lite
+
+test "parse_args handles version, help, ui, status, capture, history, and settings" {
+    assert((try parse_args([])) == .Ok(.Ui { config_path: "", db_path: "" }))
+    assert((try parse_args(["--version"])) == .Ok(.Version))
+    assert((try parse_args(["-V"])) == .Ok(.Version))
+    assert((try parse_args(["--help"])) == .Ok(.Help))
+    assert((try parse_args(["status"])) == .Ok(.Status { config_path: "", db_path: "" }))
+
+    let cap = parse_args([
+        "capture",
+        "--demo",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--output",
+        "/tmp/out",
+        "--no-clipboard",
+        "--region",
+        "10,20,300,200",
+    ]) catch {
+        e => {
+            assert(false)
+            return
+        }
+    }
+    assert(cap == .Capture {
+        demo: true,
+        width: 320,
+        height: 180,
+        output_dir: "/tmp/out",
+        config_path: "",
+        db_path: "",
+        no_clipboard: true,
+        r#region: .Some(capture.Rect { x: 10, y: 20, width: 300, height: 200 }),
+    })
+
+    let hist = parse_args(["history", "--limit", "5", "--search", "demo", "--kind", "gif"]) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(hist == .History { limit: 5, query: "demo", kind: .Some(.VideoGif), db_path: "" })
+
+    let set_hk = parse_args(["settings", "set-hotkey", "region", "Ctrl+Shift+1"]) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(set_hk == .SettingsSetHotkey { action: "region", combo: "Ctrl+Shift+1", config_path: "" })
+}
+
+test "parse_args rejects unknown commands and malformed flags" {
+    let unknown = try parse_args(["bogus"])
+    assert(unknown.is_err())
+    let bad_region = try parse_args(["capture", "--region", "10,20,0,50"])
+    assert(bad_region.is_err())
+    let bad_hotkey = try parse_args(["settings", "set-hotkey", "ocr", "F1"])
+    assert(bad_hotkey.is_err())
+}
+
+test "end_to_end capture demo, history, status, and settings persist cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sharex-lite-app") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        defer {
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+        let config_file = std.path.join(tmp.path(), "settings.json")
+        let db_path = std.path.join(tmp.path(), "history.db")
+        let out_dir = std.path.join(tmp.path(), "captures")
+
+        // 1. Update folder and hotkey via settings commands.
+        assert(exec_command(.SettingsSetFolder { folder: out_dir.clone(), config_path: config_file.clone() }) == 0u8)
+        assert(exec_command(.SettingsSetHotkey { action: "region", combo: "Ctrl+Shift+1", config_path: config_file.clone() }) == 0u8)
+        let loaded = load_effective_settings(config_file) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(loaded.save_folder == out_dir)
+        assert(loaded.hotkeys.r#region == "Ctrl+Shift+1")
+
+        // 2. Run demo capture end-to-end (PNG write + SQLite history).
+        let cap_code = exec_command(.Capture {
+            demo: true,
+            width: 160,
+            height: 96,
+            output_dir: "",
+            config_path: config_file.clone(),
+            db_path: db_path.clone(),
+            no_clipboard: true,
+            r#region: .None,
+        })
+        assert(cap_code == 0u8)
+
+        // 3. Verify SQLite history row and actual PNG file on disk.
+        let entries = history.list(db_path, 10) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(entries.len() == 1)
+        assert(entries[0].width == 160)
+        assert(entries[0].height == 96)
+        assert(entries[0].byte_size > 33)
+        let png_bytes = std.sys.Fs.read(entries[0].file_path) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let dims = capture.png_dimensions(png_bytes)
+        assert(dims == .Some(capture.Dimensions { width: 160, height: 96 }))
+
+        // 4. Verify status, history, settings show, and shell config builder.
+        assert(exec_command(.Status { config_path: config_file.clone(), db_path: db_path.clone() }) == 0u8)
+        assert(exec_command(.History { limit: 10, query: "", kind: .None, db_path: db_path.clone() }) == 0u8)
+        assert(exec_command(.SettingsShow { config_path: config_file.clone() }) == 0u8)
+
+        let shell_config = build_shell_config(loaded, entries.view_of())
+        assert(shell_config.version == VERSION)
+        assert(shell_config.items.len() == 1)
+        assert(shell_config.items[0].dimensions_label == "160x96")
+    }
+}

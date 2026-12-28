@@ -1,0 +1,551 @@
+/// Unified ShareX-Lite main window state, view, and update loop.
+namespace ui_shell
+
+/// Plain display model for a single capture history entry.
+@derive(std.Eq, std.Show)
+pub struct HistoryItem {
+    pub id: i64
+    pub title: str
+    pub kind_label: str
+    pub timestamp_label: str
+    pub file_path: str
+    pub dimensions_label: str
+    pub remote_url: str
+}
+
+/// Filter tabs for the capture history panel.
+@derive(Copy, std.Eq, std.Show)
+pub enum FilterTab {
+    All
+    Images
+    Videos
+}
+
+/// Primary view tabs in the unified main window.
+@derive(Copy, std.Eq, std.Show)
+pub enum PanelTab {
+    History
+    Settings
+}
+
+/// Display configuration passed into the main window shell.
+@derive(std.Eq, std.Show)
+pub struct ShellConfig {
+    pub version: str
+    pub save_folder: str
+    pub copy_to_clipboard: bool
+    pub s3_enabled: bool
+    pub s3_bucket: str
+    pub region_hotkey: str
+    pub scrolling_hotkey: str
+    pub record_hotkey: str
+    pub items: Vec<HistoryItem>
+}
+
+/// Messages emitted by controls inside the unified main window.
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg {
+    TriggerRegionCapture
+    TriggerScrollingCapture
+    TriggerRecord
+    ShowPanel { tab: PanelTab }
+    SetFilter { tab: FilterTab }
+    SelectItem { id: i64 }
+    ToggleCopyToClipboard
+    OpenSaveFolder
+}
+
+/// Caller-observable outcome returned by `update_state`.
+@derive(std.Eq, std.Show)
+pub enum Action {
+    None
+    RegionCapture
+    ScrollingCapture
+    Record
+    OpenFolder { path: str }
+    ClipboardToggled { enabled: bool }
+    ItemSelected { id: i64 }
+}
+
+/// State owned by the unified main window.
+@derive(std.Eq, std.Show)
+pub struct ShellState {
+    pub config: ShellConfig
+    pub panel: PanelTab
+    pub filter: FilterTab
+    pub selected_id: Option<i64>
+    pub status_text: str
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.into_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_video_label(kind_label: str) -> bool {
+    let low = to_lower_ascii(kind_label)
+    low.contains("video") || low.contains("gif") || low.contains("mp4")
+}
+
+priv fn matches_filter(item: HistoryItem, filter: FilterTab) -> bool {
+    match filter {
+        .All => true
+        .Images => !is_video_label(item.kind_label)
+        .Videos => is_video_label(item.kind_label)
+    }
+}
+
+/// Builds the initial `ShellState` from `config`.
+pub fn new_state(move config: ShellConfig) -> ShellState {
+    let selected_id: Option<i64> = if config.items.len() > 0 {
+        .Some(config.items[0].id)
+    } else {
+        .None
+    }
+    let count = config.items.len()
+    let status_text = if count == 0 {
+        "Ready"
+    } else if count == 1 {
+        "Ready | 1 capture"
+    } else {
+        "Ready | $count captures"
+    }
+    ShellState {
+        config: move config,
+        panel: .History,
+        filter: .All,
+        selected_id,
+        status_text,
+    }
+}
+
+/// Returns indices of history items visible under the current filter tab.
+pub fn filtered_indices(s: ShellState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.config.items.len() {
+        if matches_filter(s.config.items[i], s.filter) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Returns cloned history items visible under the current filter tab.
+pub fn filtered_items(s: ShellState) -> Vec<HistoryItem> {
+    let out: Vec<HistoryItem> = []
+    for i in 0..s.config.items.len() {
+        if matches_filter(s.config.items[i], s.filter) {
+            out.push(s.config.items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn filter_label(tab: FilterTab) -> str {
+    match tab {
+        .All => "All"
+        .Images => "Images"
+        .Videos => "Videos"
+    }
+}
+
+/// Applies one UI message to `s` and returns the corresponding host action.
+pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
+    match move msg {
+        .TriggerRegionCapture => {
+            s.status_text = "Region capture requested (Stage 2 overlay)"
+            .RegionCapture
+        }
+        .TriggerScrollingCapture => {
+            s.status_text = "Scrolling capture requested (Stage 3)"
+            .ScrollingCapture
+        }
+        .TriggerRecord => {
+            s.status_text = "Video recording (GIF/MP4) requested (Stage 3)"
+            .Record
+        }
+        .ShowPanel { tab } => {
+            s.panel = tab
+            s.status_text = match tab {
+                .History => "Viewing capture history"
+                .Settings => "Viewing settings summary"
+            }
+            .None
+        }
+        .SetFilter { tab } => {
+            s.filter = tab
+            let visible = filtered_indices(s).len()
+            s.status_text = "Filter: ${filter_label(tab)} ($visible shown)"
+            .None
+        }
+        .SelectItem { id } => {
+            s.selected_id = .Some(id)
+            s.status_text = "Selected capture #$id"
+            .ItemSelected { id }
+        }
+        .ToggleCopyToClipboard => {
+            let next = !s.config.copy_to_clipboard
+            s.config.copy_to_clipboard = next
+            s.status_text = if next {
+                "Copy to clipboard enabled"
+            } else {
+                "Copy to clipboard disabled"
+            }
+            .ClipboardToggled { enabled: next }
+        }
+        .OpenSaveFolder => {
+            let path = s.config.save_folder.clone()
+            s.status_text = if path.trim().is_empty() {
+                "No save folder configured"
+            } else {
+                "Save folder: $path"
+            }
+            .OpenFolder { path }
+        }
+    }
+}
+
+priv fn c_window_bg() -> ui.Color { ui.Color.from_rgb(0x0f1218u32, 1.0) }
+priv fn c_panel_bg() -> ui.Color { ui.Color.from_rgb(0x161b24u32, 1.0) }
+priv fn c_surface_bg() -> ui.Color { ui.Color.from_rgb(0x1d2430u32, 1.0) }
+priv fn c_hover_bg() -> ui.Color { ui.Color.from_rgb(0x252e3du32, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.from_rgb(0x2b3545u32, 1.0) }
+priv fn c_accent() -> ui.Color { ui.Color.from_rgb(0x38bdf8u32, 1.0) }
+priv fn c_accent_soft() -> ui.Color { ui.Color.from_rgb(0x163246u32, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.from_rgb(0xe6edf3u32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x94a3b8u32, 1.0) }
+priv fn c_success() -> ui.Color { ui.Color.from_rgb(0x4ade80u32, 1.0) }
+
+priv fn draw_capture_action(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    hotkey: str,
+    move msg: Msg,
+) {
+    let hint = if hotkey.trim().is_empty() { "No hotkey" } else { hotkey }
+    let card_hover = v.style(
+        ui.Style {
+            hover_bg: .Some(c_hover_bg()),
+            pressed_bg: .Some(c_accent_soft()),
+            hover_border: .Some(c_accent()),
+            ..ui.Style.plain()
+                .with_bg(c_surface_bg())
+                .with_border(1.0, c_border())
+                .with_radius(8.0)
+                .with_pad_xy(14.0, 10.0)
+        }
+    )
+    let title_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD))
+            .with_color(c_text())
+    )
+    let key_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.0, ui.FACE_MONO))
+            .with_color(c_accent())
+    )
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_hover }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", title, title_st)
+        v.text("hotkey", hint, key_st)
+    }
+}
+
+priv fn draw_tab_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let bg = if active { c_accent_soft() } else { c_surface_bg() }
+    let border = if active { c_accent() } else { c_border() }
+    let fg = if active { c_accent() } else { c_muted() }
+    let st = v.style(
+        ui.Style {
+            hover_bg: .Some(c_hover_bg()),
+            ..ui.Style.plain()
+                .with_bg(bg)
+                .with_border(1.0, border)
+                .with_color(fg)
+                .with_radius(6.0)
+                .with_pad_xy(12.0, 5.0)
+                .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+        }
+    )
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn draw_header(s: ShellState, mut v: ui.View<Msg>) {
+    let title_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(18.0, ui.FACE_BOLD))
+            .with_color(c_text())
+    )
+    let version_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_MONO))
+            .with_color(c_muted())
+    )
+    let header_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_panel_bg())
+            .with_border(1.0, c_border())
+            .with_radius(8.0)
+            .with_pad_xy(16.0, 12.0)
+    )
+    v.row("header", ui.Box { h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: header_st }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Baseline }) { mut v =>
+            v.text("title", "ShareX-Lite", title_st)
+            v.text("version", "v${s.config.version}", version_st)
+        }
+        v.row("nav", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            draw_tab_button(mut v, "tab_history", "History", s.panel is .History, .ShowPanel { tab: .History })
+            draw_tab_button(mut v, "tab_settings", "Settings", s.panel is .Settings, .ShowPanel { tab: .Settings })
+        }
+    }
+}
+
+priv fn draw_capture_bar(s: ShellState, mut v: ui.View<Msg>) {
+    v.row("capture_bar", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+        draw_capture_action(mut v, "act_region", "Region Capture", s.config.region_hotkey, .TriggerRegionCapture)
+        draw_capture_action(mut v, "act_scrolling", "Scrolling Capture", s.config.scrolling_hotkey, .TriggerScrollingCapture)
+        draw_capture_action(mut v, "act_record", "Record GIF/MP4", s.config.record_hotkey, .TriggerRecord)
+    }
+}
+
+priv fn draw_history_row(
+    mut v: ui.View<Msg>,
+    ix: u64,
+    item: HistoryItem,
+    selected: bool,
+) {
+    let bg = if selected { c_accent_soft() } else { c_surface_bg() }
+    let border = if selected { c_accent() } else { c_border() }
+    let row_st = v.style(
+        ui.Style {
+            hover_bg: .Some(c_hover_bg()),
+            ..ui.Style.plain()
+                .with_bg(bg)
+                .with_border(1.0, border)
+                .with_radius(7.0)
+                .with_pad_xy(12.0, 9.0)
+        }
+    )
+    let title_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM))
+            .with_color(c_text())
+    )
+    let meta_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
+            .with_color(c_muted())
+    )
+    let badge_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_panel_bg())
+            .with_border(1.0, c_border())
+            .with_radius(4.0)
+            .with_pad_xy(6.0, 2.0)
+            .with_font(ui.Font.sized(10.5, ui.FACE_MEDIUM))
+            .with_color(c_accent())
+    )
+    let url_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.0, ui.FACE_REGULAR))
+            .with_color(c_success())
+    )
+    v.col_ix(ix, ui.Box { h: .Hug, gap: 3.0, style: row_st }) { mut v =>
+        v.on_click(.SelectItem { id: item.id })
+        v.row("top", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("kind", item.kind_label, badge_st)
+                v.text("title", item.title, title_st)
+            }
+            v.text("meta", "${item.dimensions_label}  |  ${item.timestamp_label}", meta_st)
+        }
+        v.text("path", item.file_path, meta_st)
+        if !item.remote_url.trim().is_empty() {
+            v.text("url", item.remote_url, url_st)
+        }
+    }
+}
+
+priv fn draw_history_panel(s: ShellState, mut v: ui.View<Msg>) {
+    let indices = filtered_indices(s)
+    let panel_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_panel_bg())
+            .with_border(1.0, c_border())
+            .with_radius(8.0)
+            .with_pad_all(12.0)
+    )
+    let count_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
+            .with_color(c_muted())
+    )
+    let empty_title_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(14.5, ui.FACE_SEMIBOLD))
+            .with_color(c_text())
+    )
+    v.col("history_panel", ui.Box { h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+        v.row("filter_bar", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("filters", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_tab_button(mut v, "flt_all", "All", s.filter is .All, .SetFilter { tab: .All })
+                draw_tab_button(mut v, "flt_images", "Images", s.filter is .Images, .SetFilter { tab: .Images })
+                draw_tab_button(mut v, "flt_videos", "Videos", s.filter is .Videos, .SetFilter { tab: .Videos })
+            }
+            v.text("count", "${indices.len()} shown", count_st)
+        }
+        if indices.is_empty() {
+            v.col("empty_state", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("empty_title", "No captures match this filter", empty_title_st)
+                v.text("empty_hint", "Use Region Capture, Scrolling Capture, or Record GIF/MP4 above.", count_st)
+            }
+        } else {
+            v.scroll("history_list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..indices.len() {
+                    let item_idx = indices[i]
+                    let item = s.config.items[item_idx]
+                    let is_selected = match s.selected_id {
+                        .Some(id) => id == item.id
+                        .None => false
+                    }
+                    draw_history_row(mut v, i, item, is_selected)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_kv_row(mut v: ui.View<Msg>, key: str, label: str, value: str, value_color: ui.Color) {
+    let label_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(12.5, ui.FACE_MEDIUM))
+            .with_color(c_muted())
+    )
+    let val_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(12.5, ui.FACE_MONO))
+            .with_color(value_color)
+    )
+    v.row(key, ui.Box { h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("k", label, label_st)
+        v.text("v", value, val_st)
+    }
+}
+
+priv fn draw_settings_panel(s: ShellState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_panel_bg())
+            .with_border(1.0, c_border())
+            .with_radius(8.0)
+            .with_pad_all(16.0)
+    )
+    let section_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD))
+            .with_color(c_text())
+    )
+    let folder = if s.config.save_folder.trim().is_empty() {
+        "(not configured)"
+    } else {
+        s.config.save_folder
+    }
+    let s3_status = if s.config.s3_enabled {
+        if s.config.s3_bucket.trim().is_empty() {
+            "Enabled (no bucket set)"
+        } else {
+            "Enabled (${s.config.s3_bucket})"
+        }
+    } else {
+        "Disabled"
+    }
+    let s3_color = if s.config.s3_enabled { c_success() } else { c_muted() }
+
+    v.col("settings_panel", ui.Box { h: .Fill, gap: 14.0, style: panel_st }) { mut v =>
+        v.text("storage_heading", "Storage & Upload", section_st)
+        v.row("folder_row", ui.Box { h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            draw_kv_row(mut v, "save_folder", "Save Folder", folder, c_text())
+            draw_tab_button(mut v, "open_folder", "Open Folder", false, .OpenSaveFolder)
+        }
+        v.row("clipboard_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            ui.kit.switch(mut v, "copy_clipboard", "Copy captures to clipboard", s.config.copy_to_clipboard, .ToggleCopyToClipboard, .Dark)
+        }
+        draw_kv_row(mut v, "s3_status", "S3 Upload", s3_status, s3_color)
+
+        v.spacer("divider_gap", .Fill, .Fixed { pt: 6.0 })
+        v.text("hotkeys_heading", "Hotkeys (Minimal)", section_st)
+        draw_kv_row(mut v, "hk_region", "Region Capture", s.config.region_hotkey, c_accent())
+        draw_kv_row(mut v, "hk_scrolling", "Scrolling Capture", s.config.scrolling_hotkey, c_accent())
+        draw_kv_row(mut v, "hk_record", "Record GIF/MP4", s.config.record_hotkey, c_accent())
+    }
+}
+
+priv fn draw_status_bar(s: ShellState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_panel_bg())
+            .with_border(1.0, c_border())
+            .with_radius(6.0)
+            .with_pad_xy(12.0, 6.0)
+    )
+    let st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
+            .with_color(c_muted())
+    )
+    v.row("status_bar", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        v.text("status_text", s.status_text, st)
+        v.text("summary", "${s.config.items.len()} total", st)
+    }
+}
+
+/// Renders the unified ShareX-Lite dark desktop window.
+pub fn draw(s: ShellState, mut v: ui.View<Msg>) {
+    let root_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_window_bg())
+            .with_pad_all(14.0)
+    )
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        draw_header(s, mut v)
+        draw_capture_bar(s, mut v)
+        match s.panel {
+            .History => draw_history_panel(s, mut v)
+            .Settings => draw_settings_panel(s, mut v)
+        }
+        draw_status_bar(s, mut v)
+    }
+}
+
+/// Opens the native ShareX-Lite main window (`920 x 620`).
+pub fn run(move config: ShellConfig) -> u8 needs { ui.WindowHost } {
+    let initial = new_state(move config)
+    ui.app.run(
+        "ShareX-Lite",
+        920.0,
+        620.0,
+        move initial,
+        draw,
+        { mut s, move msg, mut _cmds =>
+            let _ = update_state(mut s, move msg)
+        },
+    )
+}

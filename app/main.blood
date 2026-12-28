@@ -1,0 +1,40 @@
+/// ShareX-Lite single-app executable entry point.
+namespace sharex_lite
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = parse_args(args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${ParseError.message(e)}")
+                return 2u8
+            }
+        }
+        match move cmd {
+            .Ui { config_path, db_path } => {
+                let config_file = resolve_config_path(config_path)
+                let hist_file = resolve_db_path(db_path)
+                let loaded = load_effective_settings(config_file) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("error: ${settings.Error.message(e)}")
+                        return 1u8
+                    }
+                }
+                let entries: Vec<history.Entry> = try {
+                    history.init(hist_file)?
+                    history.list(hist_file, 100)?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("warning: history unavailable: ${history.Error.message(e)}")
+                        []
+                    }
+                }
+                let shell_config = build_shell_config(loaded, entries.view_of())
+                provide { ui.WindowHost } {
+                    ui_shell.run(move shell_config)
+                }
+            }
+            other => exec_command(other)
+        }
+    }
+}

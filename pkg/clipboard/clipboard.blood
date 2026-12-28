@@ -1,0 +1,219 @@
+namespace clipboard
+
+/// Target clipboard backend selected for the current operating system and session.
+@derive(Copy, std.Eq, std.Show)
+pub enum Backend {
+    Wayland
+    X11
+    MacOs
+    Windows
+    Unsupported
+}
+
+/// Pure command invocation plan for copying data to a clipboard backend.
+@derive(std.Eq, std.Show)
+pub struct CommandPlan {
+    pub backend: Backend
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Recoverable errors raised while planning or executing clipboard operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    EmptyPath
+    FileNotFound { path: str }
+    UnsupportedBackend
+    CommandFailed { backend: Backend, detail: str }
+    Io { path: str, detail: str }
+}
+
+/// Returns a human-readable message describing a clipboard error.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .EmptyPath => "clipboard file path must not be empty"
+        .FileNotFound { path } => "clipboard source file not found: '$path'"
+        .UnsupportedBackend => "no supported clipboard backend detected for this session"
+        .CommandFailed { backend, detail } => "clipboard backend $backend failed: $detail"
+        .Io { path, detail } => "clipboard I/O error at '$path': $detail"
+    }
+}
+
+/// Detects the clipboard backend from OS and display session variables.
+pub fn detect_backend(target_os: std.os.Os, wayland_display: str, x11_display: str) -> Backend {
+    match target_os {
+        .Linux => {
+            if !wayland_display.trim().is_empty() {
+                .Wayland
+            } else if !x11_display.trim().is_empty() {
+                .X11
+            } else {
+                .Unsupported
+            }
+        }
+        .MacOs => .MacOs
+        .Windows => .Windows
+        .Wasm => .Unsupported
+    }
+}
+
+/// Detects the clipboard backend for the live host environment.
+pub fn detect_current_backend() -> Backend needs { std.sys.Env } {
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let x11 = std.sys.Env.var("DISPLAY") ?? ""
+    detect_backend(std.os.target(), wayland, x11)
+}
+
+/// Builds the command plan to copy plain UTF-8 text using `backend`.
+pub fn plan_copy_text(backend: Backend, text: str) -> CommandPlan fails { Error } {
+    match backend {
+        .Wayland => {
+            CommandPlan {
+                backend,
+                program: "wl-copy",
+                args: ["--", text.clone()],
+            }
+        }
+        .X11 => {
+            CommandPlan {
+                backend,
+                program: "sh",
+                args: ["-c", "printf '%s' \"$1\" | xclip -selection clipboard -i", "_", text.clone()],
+            }
+        }
+        .MacOs => {
+            CommandPlan {
+                backend,
+                program: "sh",
+                args: ["-c", "printf '%s' \"$1\" | pbcopy", "_", text.clone()],
+            }
+        }
+        .Windows => {
+            CommandPlan {
+                backend,
+                program: "powershell",
+                args: [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    r"Set-Clipboard -Value $args[0]",
+                    text.clone(),
+                ],
+            }
+        }
+        .Unsupported => fail .UnsupportedBackend
+    }
+}
+
+/// Builds the command plan to copy a file path string using `backend`.
+pub fn plan_copy_file_path(backend: Backend, path: str) -> CommandPlan fails { Error } {
+    if path.trim().is_empty() {
+        fail .EmptyPath
+    }
+    plan_copy_text(backend, path)?
+}
+
+/// Builds the command plan to copy the PNG image at `path` using `backend`.
+pub fn plan_copy_png_file(backend: Backend, path: str) -> CommandPlan fails { Error } {
+    if path.trim().is_empty() {
+        fail .EmptyPath
+    }
+    match backend {
+        .Wayland => {
+            CommandPlan {
+                backend,
+                program: "sh",
+                args: ["-c", "exec wl-copy --type image/png < \"$1\"", "_", path.clone()],
+            }
+        }
+        .X11 => {
+            CommandPlan {
+                backend,
+                program: "xclip",
+                args: ["-selection", "clipboard", "-t", "image/png", "-i", path.clone()],
+            }
+        }
+        .MacOs => {
+            CommandPlan {
+                backend,
+                program: "osascript",
+                args: [
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)",
+                    "-e",
+                    "end run",
+                    path.clone(),
+                ],
+            }
+        }
+        .Windows => {
+            CommandPlan {
+                backend,
+                program: "powershell",
+                args: [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    r"Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile($args[0]); [System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()",
+                    path.clone(),
+                ],
+            }
+        }
+        .Unsupported => fail .UnsupportedBackend
+    }
+}
+
+priv fn execute_plan(plan: CommandPlan) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(plan.program)
+    for i in 0..plan.args.len() {
+        std.sys.arg(mut cmd, plan.args[i])
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            fail .CommandFailed { backend: plan.backend, detail: "failed to run '$path': $kind" }
+        }
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.trim().is_empty() {
+                "exit ${output.status}"
+            } else {
+                output.stderr.trim()
+            }
+            fail .CommandFailed { backend: plan.backend, detail }
+        }
+    }
+}
+
+/// Copies UTF-8 text to the host clipboard.
+pub fn copy_text(text: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let backend = detect_current_backend()
+    let plan = plan_copy_text(backend, text)?
+    execute_plan(plan)?
+}
+
+/// Copies a file path string to the host clipboard.
+pub fn copy_file_path(path: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let backend = detect_current_backend()
+    let plan = plan_copy_file_path(backend, path)?
+    execute_plan(plan)?
+}
+
+/// Copies a PNG image file to the host clipboard after verifying the file exists.
+pub fn copy_png_file(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail .EmptyPath
+    }
+    let exists = std.sys.Fs.exists(trimmed) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail .Io { path: err_path, detail: "$kind" }
+        }
+    }
+    if !exists {
+        fail .FileNotFound { path: trimmed.clone() }
+    }
+    let backend = detect_current_backend()
+    let plan = plan_copy_png_file(backend, trimmed)?
+    execute_plan(plan)?
+}

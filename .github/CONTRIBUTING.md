@@ -1,12 +1,22 @@
-# Contributing to ShareX
+# Contributing to ShareX-Lite
 
-## Pull requests
+ShareX-Lite is a stripped-down, single-app rewrite of ShareX in [Blood](https://github.com/ShareX/blood).
 
-ShareX has limited maintainer time available for reviewing pull requests. Before you open a pull request, please keep the following in mind:
+## Scope
 
-- **A pull request is not guaranteed a review.** We may not get to it quickly, or at all.
-- **Pull requests may be closed without being merged**, including when they fall outside the project's direction or require more review time than we have available.
-- **Small, focused bug fixes are our priority for review.** Keep each pull request focused on one fix, with a clear description of the problem and how you tested it.
-- **Large features are unlikely to be considered.** Before investing time in a larger change, open an issue to discuss it. Discussion does not guarantee that a resulting pull request will be reviewed or merged.
+Before opening a pull request, read [docs/SCOPE.md](../docs/SCOPE.md). Changes outside the narrow ShareX-Lite feature set (region capture with annotations, scrolling capture, GIF/MP4 recording, save to folder, clipboard copy, Amazon S3 upload, and the unified English-only main window) are out of scope.
 
-Thank you for understanding, and for helping improve ShareX.
+## Workflow
+
+1. Fork or branch from `develop`.
+2. Install Blood `0.0.25` and Clang 16+ (see [docs/DEVELOPMENT.md](../docs/DEVELOPMENT.md)).
+3. Run the verification gate before opening a PR:
+   ```sh
+   blood pkg fetch
+   blood check
+   blood lint
+   blood test
+   mkdir -p build && blood build sharex_lite.main -o build/sharex-lite
+   ```
+4. Follow Conventional Commits 1.0.0 (`<type>(<scope>): <description>`, imperative, <= 72 chars, no trailing period).
+5. Keep pull requests focused on one logical change with matching tests and docs.

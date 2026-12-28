@@ -1,0 +1,13 @@
+/// Screen capture pipeline, PNG encoding, and Stage 1 demo image generator.
+Package {
+    name: "capture"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process]
+    deps: [
+        Dep { name: "image", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/capture/*_tests.blood"] }
+        Batch { name: "capture", include: ["pkg/capture/*.blood"] }
+    ]
+}

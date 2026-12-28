@@ -1,0 +1,349 @@
+namespace storage
+
+const MAX_COLLISION_ATTEMPTS: u64 = 10_000
+
+/// Broken-down UTC timestamp used for filename pattern expansion.
+@derive(Copy, std.Eq, std.Show)
+pub struct Timestamp {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// Recoverable errors raised during path resolution or atomic file saving.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidPath { detail: str }
+    Io { path: str, detail: str }
+    Exhausted { dir: str, stem: str }
+}
+
+/// Returns a human-readable message describing a storage error.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .InvalidPath { detail } => "invalid storage path: $detail"
+        .Io { path, detail } => "storage I/O error at '$path': $detail"
+        .Exhausted { dir, stem } => "no free filename available in '$dir' for '$stem'"
+    }
+}
+
+/// Returns the current UTC timestamp from the active clock service.
+pub fn now_timestamp() -> Timestamp needs { std.sys.Clock } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let dt: std.time.DateTime = std.time.at_offset(now, 0)
+    Timestamp {
+        year: dt.date.year,
+        month: dt.date.month,
+        day: dt.date.day,
+        hour: dt.time.hour,
+        minute: dt.time.minute,
+        second: dt.time.second,
+    }
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let digits: str = ""
+    std.text.push_u64(mut digits, value)
+    let len = digits.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push_byte('0')
+        }
+    }
+    out.push_str(digits)
+}
+
+priv fn is_unsafe_filename_byte(b: u8) -> bool {
+    b < 32 || b == 127 || b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+}
+
+priv fn sanitize_component(raw: str, fallback: str) -> str {
+    let pre = trim_dots_and_spaces(raw)
+    if pre.is_empty() {
+        return fallback.clone()
+    }
+    let bytes: [u8] = pre
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev_dot = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32 || b == 127 {
+            prev_dot = false
+            continue
+        }
+        if is_unsafe_filename_byte(b) {
+            buf.push_byte('_')
+            prev_dot = false
+            continue
+        }
+        if b == '.' {
+            if prev_dot {
+                buf.push_byte('_')
+                prev_dot = false
+            } else {
+                buf.push_byte('.')
+                prev_dot = true
+            }
+            continue
+        }
+        buf.push_byte(b)
+        prev_dot = false
+    }
+    let cleaned = (buf.to_str() ?? fallback).trim()
+    let stripped = trim_dots_and_spaces(cleaned)
+    let no_dots = stripped.replace("..", "_")
+    if no_dots.is_empty() {
+        fallback.clone()
+    } else {
+        no_dots
+    }
+}
+
+priv fn trim_dots_and_spaces(text: str) -> str {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    while start < bytes.len() && (bytes[start] == ' ' || bytes[start] == '.') {
+        start += 1
+    }
+    let end: u64 = bytes.len()
+    while end > start && (bytes[end - 1] == ' ' || bytes[end - 1] == '.') {
+        end -= 1
+    }
+    if start >= end {
+        ""
+    } else {
+        std.text.from_utf8_slice(bytes[start..end]) ?? ""
+    }
+}
+
+priv fn sanitize_extension(raw: str) -> str {
+    let bytes: [u8] = raw
+    let start: u64 = 0
+    while start < bytes.len() && (bytes[start] == '.' || bytes[start] == ' ') {
+        start += 1
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b < 32 || b == 127 || is_unsafe_filename_byte(b) || b == '.' || b == ' ' {
+            continue
+        }
+        buf.push_byte(b)
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn join_stem_ext(stem: str, ext: str) -> str {
+    if ext.is_empty() {
+        stem.clone()
+    } else {
+        "$stem.$ext"
+    }
+}
+
+/// Expands `%y`, `%mo`, `%d`, `%h`, `%mi`, `%s`, `%pn`, and `%%`, then sanitizes path hazards.
+pub fn format_filename(pattern: str, ts: Timestamp, prefix: str, ext: str) -> str {
+    let safe_prefix = sanitize_component(prefix, "")
+    let bytes: [u8] = pattern
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 32)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 1 < bytes.len() {
+            let next = bytes[i + 1]
+            if i + 2 < bytes.len() {
+                let third = bytes[i + 2]
+                if next == 'm' && third == 'o' {
+                    push_padded_u64(mut out, ts.month.to_u64(), 2)
+                    i += 3
+                    continue
+                }
+                if next == 'm' && third == 'i' {
+                    push_padded_u64(mut out, ts.minute.to_u64(), 2)
+                    i += 3
+                    continue
+                }
+                if next == 'p' && third == 'n' {
+                    out.push_str(safe_prefix)
+                    i += 3
+                    continue
+                }
+            }
+            match next {
+                'y' => {
+                    let yr: u64 = if ts.year < 0 { 0 } else { ts.year.to_u64() }
+                    push_padded_u64(mut out, yr, 4)
+                    i += 2
+                }
+                'd' => {
+                    push_padded_u64(mut out, ts.day.to_u64(), 2)
+                    i += 2
+                }
+                'h' => {
+                    push_padded_u64(mut out, ts.hour.to_u64(), 2)
+                    i += 2
+                }
+                's' => {
+                    push_padded_u64(mut out, ts.second.to_u64(), 2)
+                    i += 2
+                }
+                '%' => {
+                    out.push_byte('%')
+                    i += 2
+                }
+                _ => {
+                    out.push_byte('%')
+                    out.push_byte(next)
+                    i += 2
+                }
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    let raw_stem = out.to_str() ?? "capture"
+    let clean_stem = sanitize_component(raw_stem, "capture")
+    let clean_ext = sanitize_extension(ext)
+    join_stem_ext(clean_stem, clean_ext)
+}
+
+priv fn candidate_name(clean_stem: str, clean_ext: str, attempt: u64) -> str {
+    if attempt == 0 {
+        join_stem_ext(clean_stem, clean_ext)
+    } else {
+        let numbered = "${clean_stem}_$attempt"
+        join_stem_ext(numbered, clean_ext)
+    }
+}
+
+/// Returns a collision-free file path under `dir`, appending `_1`, `_2`, ... when needed.
+pub fn unique_path(dir: str, stem: str, ext: str) -> str needs { std.sys.Fs } fails { Error } {
+    let trimmed_dir = dir.trim()
+    if trimmed_dir.is_empty() {
+        fail .InvalidPath { detail: "output directory must not be empty" }
+    }
+    let clean_stem = sanitize_component(stem, "capture")
+    let clean_ext = sanitize_extension(ext)
+    for attempt in 0..MAX_COLLISION_ATTEMPTS {
+        let name = candidate_name(clean_stem, clean_ext, attempt)
+        let candidate = std.path.join(trimmed_dir, name)
+        let taken = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail .Io { path: err_path, detail: "$kind" }
+            }
+        }
+        if !taken {
+            return candidate
+        }
+    }
+    fail .Exhausted { dir: trimmed_dir.clone(), stem: clean_stem }
+}
+
+priv fn remove_temp_quiet(path: str) needs { std.sys.Fs } {
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match removed {
+        .Ok(()) => ()
+        .Err(std.sys.IoError { .. }) => ()
+    }
+}
+
+priv fn write_temp_file(dir: str, clean_stem: str, data: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let seed = std.sys.Fs.temp_seed(clean_stem)
+    let pid = seed.0
+    let nonce = seed.1
+    for attempt in 0..MAX_COLLISION_ATTEMPTS {
+        let tmp_name = ".${clean_stem}.${pid}.${nonce}.${attempt}.tmp"
+        let tmp_path = std.path.join(dir, tmp_name)
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(tmp_path, .CreateNew)
+        let fd = match move fd_res {
+            .Ok(handle) => handle
+            .Err(std.sys.IoError { kind, path: err_path }) => {
+                if kind is .Exists {
+                    continue
+                }
+                fail .Io { path: err_path, detail: "$kind" }
+            }
+        }
+        let write_ok = true
+        let write_detail = ""
+        std.sys.Fs.write_all(fd, data) catch {
+            std.sys.IoError { kind, .. } => {
+                write_ok = false
+                write_detail = "$kind"
+            }
+        }
+        std.sys.Fs.close(move fd) catch {
+            std.sys.IoError { kind, .. } => {
+                if write_ok {
+                    write_ok = false
+                    write_detail = "$kind"
+                }
+            }
+        }
+        if !write_ok {
+            remove_temp_quiet(tmp_path)
+            fail .Io { path: tmp_path, detail: write_detail }
+        }
+        return tmp_path
+    }
+    fail .Exhausted { dir: dir.clone(), stem: clean_stem.clone() }
+}
+
+/// Atomically writes `data` into a sibling temp file and publishes it to a collision-free path.
+pub fn save_bytes_atomic(dir: str, stem: str, ext: str, data: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let trimmed_dir = dir.trim()
+    if trimmed_dir.is_empty() {
+        fail .InvalidPath { detail: "output directory must not be empty" }
+    }
+    std.sys.Fs.make_dir_all(trimmed_dir) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail .Io { path: err_path, detail: "$kind" }
+        }
+    }
+    let clean_stem = sanitize_component(stem, "capture")
+    let clean_ext = sanitize_extension(ext)
+    let tmp_path = write_temp_file(trimmed_dir, clean_stem, data)?
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    for attempt in 0..MAX_COLLISION_ATTEMPTS {
+        let name = candidate_name(clean_stem, clean_ext, attempt)
+        let target = std.path.join(trimmed_dir, name)
+        let target_os = std.path.OsPath.from_str(target)
+        let link_res: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(tmp_os, target_os)
+        match link_res {
+            .Ok(()) => {
+                remove_temp_quiet(tmp_path)
+                return target
+            }
+            .Err(std.sys.IoError { kind, path: err_path }) => {
+                if kind is .Exists {
+                    continue
+                }
+                if kind is .Other { code } && (code == std.os.ENOSYS || code == std.os.ENOTSUP) {
+                    let taken = std.sys.Fs.exists(target) catch {
+                        std.sys.IoError { kind: ek, path: ep } => {
+                            remove_temp_quiet(tmp_path)
+                            fail .Io { path: ep, detail: "$ek" }
+                        }
+                    }
+                    if taken {
+                        continue
+                    }
+                    std.sys.Fs.rename(tmp_path, target) catch {
+                        std.sys.IoError { kind: rk, path: rp } => {
+                            remove_temp_quiet(tmp_path)
+                            fail .Io { path: rp, detail: "$rk" }
+                        }
+                    }
+                    return target
+                }
+                remove_temp_quiet(tmp_path)
+                fail .Io { path: err_path, detail: "$kind" }
+            }
+        }
+    }
+    remove_temp_quiet(tmp_path)
+    fail .Exhausted { dir: trimmed_dir.clone(), stem: clean_stem }
+}

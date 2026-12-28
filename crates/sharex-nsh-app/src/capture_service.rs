@@ -8,32 +8,47 @@ use sharex_core::paths::AppPaths;
 use sharex_history::{History, HistoryItem, HistoryPage, HistoryPageQuery};
 use std::path::PathBuf;
 
-/// Returns ShareX Canary's screenshots folder (`~/Pictures/ShareX-Canary/YYYY-MM`).
-pub fn screenshots_dir() -> PathBuf {
-    let base = dirs::picture_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("ShareX-Canary")
-        .join(Local::now().format("%Y-%m").to_string())
-}
-
-pub(crate) fn history_is_sandboxed() -> bool {
-    static SANDBOX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SANDBOX.get_or_init(|| {
+/// Returns the resolved [`AppPaths`] for this process (`-sandbox` > `-portable`/`-p` or `Portable` file > local data dir).
+pub(crate) fn process_app_settings() -> &'static AppPaths {
+    static SETTINGS: std::sync::OnceLock<AppPaths> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        AppPaths::app_settings(&args).sandbox
+        AppPaths::app_settings(&args)
     })
 }
 
+fn screenshots_dir_for(settings: &AppPaths) -> PathBuf {
+    let base = if settings.portable {
+        settings.personal_folder.join("Screenshots")
+    } else {
+        dirs::picture_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ShareX-Canary")
+    };
+    base.join(Local::now().format("%Y-%m").to_string())
+}
+
+/// Returns ShareX Canary's screenshots folder (`~/Pictures/ShareX-Canary/YYYY-MM`, or
+/// `<portable_personal_folder>/Screenshots/YYYY-MM` in portable mode).
+pub fn screenshots_dir() -> PathBuf {
+    screenshots_dir_for(process_app_settings())
+}
+
+pub(crate) fn history_is_sandboxed() -> bool {
+    process_app_settings().sandbox
+}
+
+#[cfg(test)]
 fn history_db_path_for(args: &[String], data_local_dir: Option<PathBuf>) -> PathBuf {
     AppPaths::app_settings_in(args, data_local_dir).history_file()
 }
 
-/// Uses a process-local path in sandbox so diagnostics and settings paths also stay isolated.
-/// Returns ShareX Canary's history SQLite path (`~/.local/share/sharex-canary/History.db`).
+/// Returns ShareX Canary's history SQLite path (`<settings_dir>/History.db`):
+/// `~/.local/share/sharex-canary/History.db` when installed, `<portable_base>/ShareX/History.db`
+/// in portable mode, or a process-local temp folder in sandbox mode.
 pub fn history_db_path() -> PathBuf {
-    let args = if history_is_sandboxed() { vec!["-sandbox".to_owned()] } else { Vec::new() };
-    history_db_path_for(&args, dirs::data_local_dir())
+    process_app_settings().history_file()
 }
 
 pub fn query_history_at(
@@ -183,10 +198,50 @@ mod tests {
     }
 
     #[test]
+    fn portable_and_sandbox_settings_isolate_history_and_screenshots() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharex-nsh-portable-paths-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("app");
+        let local = dir.join("local");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let installed = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(installed.history_file(), local.join("sharex-canary").join("History.db"));
+        assert!(!installed.portable);
+
+        let via_flag = AppPaths::app_settings_with_base(&["-portable".to_owned()], Some(local.clone()), &base);
+        assert_eq!(via_flag.history_file(), base.join("ShareX").join("History.db"));
+        assert!(via_flag.portable);
+        assert_eq!(
+            screenshots_dir_for(&via_flag),
+            base.join("ShareX")
+                .join("Screenshots")
+                .join(Local::now().format("%Y-%m").to_string())
+        );
+
+        std::fs::write(base.join("Portable"), b"").unwrap();
+        let via_marker = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(via_marker.history_file(), base.join("ShareX").join("History.db"));
+        assert!(via_marker.portable);
+
+        let sandboxed = AppPaths::app_settings_with_base(&["-sandbox".to_owned()], Some(local.clone()), &base);
+        assert!(sandboxed.sandbox);
+        assert!(!sandboxed.portable);
+        assert!(sandboxed.history_file().starts_with(std::env::temp_dir()));
+        assert!(sandboxed.history_file().to_string_lossy().contains("sharex-canary-sandbox-"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sandbox_flag_isolates_history_db_path_from_live_data_dir() {
         let live_local = PathBuf::from("/tmp/sharex-live-data-dir-test");
         let normal = history_db_path_for(&[], Some(live_local.clone()));
-        assert_eq!(normal, live_local.join("sharex-canary").join("History.db"));
+        let expected_normal = AppPaths::app_settings_in(&[], Some(live_local.clone())).history_file();
+        assert_eq!(normal, expected_normal);
 
         let sandboxed = history_db_path_for(&["-sandbox".to_owned()], Some(live_local.clone()));
         assert_ne!(sandboxed, normal);

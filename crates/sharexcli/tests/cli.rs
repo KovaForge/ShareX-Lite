@@ -25,6 +25,8 @@ impl Sandbox {
         std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(root.join("empty")).expect("the folders");
         std::fs::create_dir_all(root.join("home")).expect("the home");
+        // Match `current_exe().canonicalize()` when CARGO_TARGET_TMPDIR sits behind a symlink.
+        let root = root.canonicalize().unwrap_or(root);
         place_binary(&root.join("sharexcli"));
         std::fs::write(root.join("Portable"), b"").expect("the marker");
         Self { root }
@@ -55,9 +57,13 @@ impl Sandbox {
         self.run_with(args, b"")
     }
 
-    /// The app's settings folder for this `HOME`.
+    /// The app's settings folder for this `HOME` and portable layout.
     fn settings(&self) -> PathBuf {
-        AppPaths::app_settings_in(&[], Some(self.root.join("home/.local/share"))).personal_folder
+        AppPaths::app_settings_with_base(&[], Some(self.root.join("home/.local/share")), &self.root).personal_folder
+    }
+
+    fn installed_settings(&self) -> PathBuf {
+        self.root.join("home/.local/share/sharex-canary")
     }
 
     fn file(&self, name: &str, data: &[u8]) -> String {
@@ -433,7 +439,7 @@ fn a_copy_in_a_portable_install_uses_the_settings_of_the_app() {
         let run = Run::from(spawn(&mut command).wait_with_output().expect("sharexcli ends"));
         assert_eq!(
             run.json()["settingsFolder"],
-            sandbox.settings().to_str().expect("a path"),
+            install.join("ShareX").to_str().expect("a path"),
             "{}",
             program.display()
         );
@@ -441,23 +447,38 @@ fn a_copy_in_a_portable_install_uses_the_settings_of_the_app() {
 }
 
 #[test]
-fn the_settings_folder_is_the_apps_with_and_without_a_portable_marker() {
+fn portable_uses_its_own_folder_and_sandbox_overrides_it() {
     let sandbox = Sandbox::new("same-folder");
-    let expected = sandbox.settings();
+    let portable = sandbox.root.join("ShareX");
+    let installed = sandbox.installed_settings();
     let folder = |args: &[&str]| sandbox.run(args).json()["settingsFolder"].clone();
 
-    assert_eq!(folder(&["doctor", "--json"]), expected.to_str().expect("a path"), "portable marker");
-    assert_eq!(folder(&["doctor", "--portable", "--json"]), expected.to_str().expect("a path"), "--portable");
+    assert_eq!(folder(&["doctor", "--json"]), portable.to_str().expect("a path"), "portable marker");
+    assert!(!installed.exists(), "portable marker must not create installed settings folder");
+
+    let sandbox_dir = folder(&["doctor", "--sandbox", "--json"]);
+    assert!(
+        sandbox_dir.as_str().is_some_and(|p| p.contains("sharex-canary-sandbox-")),
+        "expected sandbox folder, got {sandbox_dir}"
+    );
+    assert!(!portable.exists(), "--sandbox must not create portable folder");
+    assert!(!installed.exists(), "--sandbox must not create installed folder");
+
     std::fs::remove_file(sandbox.root.join("Portable")).expect("the marker");
-    assert_eq!(folder(&["doctor", "--json"]), expected.to_str().expect("a path"), "normal layout");
+    assert_eq!(folder(&["doctor", "--portable", "--json"]), portable.to_str().expect("a path"), "--portable");
+    assert_eq!(folder(&["doctor", "--json"]), installed.to_str().expect("a path"), "normal layout");
 }
 
 #[test]
 fn what_the_app_saved_is_listed_and_the_sandbox_sees_none_of_it() {
     let sandbox = Sandbox::new("app-files");
     sandbox.kovaforge("http://127.0.0.1:9");
-    let other = sandbox.root.join("ShareX");
-    assert!(!other.join("FileTypeRoutes.json").exists(), "nothing is written beside the program");
+    let portable = sandbox.root.join("ShareX");
+    assert!(portable.join("FileTypeRoutes.json").exists(), "portable writes beside the program");
+    assert!(
+        !sandbox.installed_settings().join("FileTypeRoutes.json").exists(),
+        "portable must not write to the installed settings folder"
+    );
 
     let list = sandbox.run(&["instance", "list", "--json"]).ok().json();
     assert_eq!(list["instances"].as_array().map(Vec::len), Some(1));

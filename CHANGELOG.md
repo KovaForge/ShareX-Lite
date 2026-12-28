@@ -4,6 +4,7 @@ All notable user-facing changes to ShareX Canary are documented here. Each relea
 
 ## Unreleased
 
+- Portable builds (with a `Portable` file beside the executable/launcher or `-portable`/`-p`) now keep settings, history, screenshots, and user extensions in their own `ShareX/` folder instead of sharing `%LOCALAPPDATA%\sharex-canary` with installed copies.
 - Fixed drawings made in the region capture overlay being lost when the capture is confirmed.
 - Fixed ellipse and freehand regions being shown and saved as rectangles: the outline and the image now follow the shape, transparent outside it.
 - Fixed multi region capture keeping only the last region: the image now holds every selected region, transparent between them, and repeating the last region does the same.

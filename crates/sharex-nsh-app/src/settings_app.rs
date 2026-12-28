@@ -738,8 +738,14 @@ fn pick_folder(title: Key, apply: impl Fn(String) + 'static) {
 
 /// The personal folder the program runs in, or the one the saved path names.
 fn paths_now(personal_text: &str) -> sharex_core::paths::AppPaths {
-    let personal_folder = crate::store_settings::config_dir().unwrap_or_else(|| sharex_core::paths::personal_folder_preview(personal_text, false));
-    sharex_core::paths::AppPaths { personal_folder, portable: false, sandbox: false }
+    let settings = crate::capture_service::process_app_settings();
+    let personal_folder = crate::store_settings::config_dir()
+        .unwrap_or_else(|| sharex_core::paths::personal_folder_preview(personal_text, settings.portable));
+    sharex_core::paths::AppPaths {
+        personal_folder,
+        portable: settings.portable,
+        sandbox: settings.sandbox,
+    }
 }
 
 /// `UpdateScreenshotsFolderPreview`: the screenshots folder with the sub folder pattern, or the error prefix and
@@ -1207,7 +1213,8 @@ fn personal_folder_view(t: ShareXTheme) -> View {
     let file = sharex_core::paths::personal_path_config_file();
     let text = signal(sharex_core::paths::read_personal_path_config(&file));
     let notice = signal(String::new());
-    let preview = move || sharex_core::paths::personal_folder_preview(&text.get(), false);
+    let portable = crate::capture_service::process_app_settings().portable;
+    let preview = move || sharex_core::paths::personal_folder_preview(&text.get(), portable);
     let store = {
         let file = file.clone();
         move |v: String| {

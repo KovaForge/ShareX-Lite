@@ -21,16 +21,11 @@ pub struct Context {
 }
 
 impl Context {
-    /// Loads the files the app reads ([`AppPaths::app_settings`]). `-sandbox` reads and writes none of them;
-    /// `-portable` changes nothing, as it does not move the app's settings either.
+    /// Loads the files the app reads ([`AppPaths::app_settings`]): `<local data>/sharex-canary` when installed,
+    /// `<portable_base>/ShareX` in portable mode (`Portable` file or `-portable`/`-p`), or a temp folder with
+    /// `-sandbox` (which reads and writes none of them).
     pub fn load(args: &[String]) -> Self {
         let paths = AppPaths::app_settings(args);
-        if args.iter().any(|a| {
-            let a = a.trim_start_matches(['-', '/']);
-            a.eq_ignore_ascii_case("portable") || a.eq_ignore_ascii_case("p")
-        }) {
-            eprintln!("Note: -portable does not move the settings; they are in {}.", paths.personal_folder.display());
-        }
         // No `set_up_secret_store` here: the app sets up none for UploadersConfig.json, so a save that sealed its
         // values would leave the app with placeholders for its keys and tokens.
         let backup = paths.backup_folder();

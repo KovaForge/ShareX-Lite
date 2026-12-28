@@ -57,7 +57,7 @@ Upload options:
 Options of every command:
   --json          Print one JSON object
   --quiet         No warnings on stderr
-  --portable, -p  Changes nothing: the settings are where ShareX Canary keeps them
+  --portable, -p  Keep settings in the ShareX folder beside the executable
   --sandbox       Do not write settings or data files
   -h, --help      Print this help
   -V, --version   Print the version
@@ -306,15 +306,20 @@ fn dispatch(args: &Args, emitter: &Arc<Emitter>) -> Result<Report, Failure> {
 }
 
 /// Starts the destination extensions, the same ones the app loads. Only for commands that need them.
-fn start_extensions() -> Result<Arc<DestinationExtensionRuntime>, String> {
-    let extra = sharex_core::paths::default_personal_folder().join("extensions").join("destinations");
+fn start_extensions(paths: &sharex_core::AppPaths) -> Result<Arc<DestinationExtensionRuntime>, String> {
+    let base = if paths.portable {
+        paths.personal_folder.clone()
+    } else {
+        sharex_core::paths::default_personal_folder()
+    };
+    let extra = base.join("extensions").join("destinations");
     let runtime = DestinationExtensionRuntime::start_default(Some(&extra))?;
     runtime.install_global();
     Ok(runtime)
 }
 
-fn extensions_or_fail() -> Result<Arc<DestinationExtensionRuntime>, Failure> {
-    start_extensions()
+fn extensions_or_fail(paths: &sharex_core::AppPaths) -> Result<Arc<DestinationExtensionRuntime>, Failure> {
+    start_extensions(paths)
         .map_err(|e| Failure::failed("extensions_failed", format!("The destination extensions did not start: {e}")))
 }
 
@@ -443,7 +448,7 @@ fn upload(args: &Args, emitter: &Arc<Emitter>) -> Result<Report, Failure> {
     if !explain && let Some(message) = ops::upload_disabled_message(&context) {
         return Err(Failure::failed("upload_disabled", message));
     }
-    let _extensions = extensions_or_fail()?;
+    let _extensions = extensions_or_fail(&context.paths)?;
 
     let data: Option<Vec<u8>> = if explain {
         None
@@ -794,7 +799,7 @@ fn instance(args: &Args, sub: &str) -> Result<Report, Failure> {
             let operands = args.operands(2, 1, 2, "instance add <uploader> [name]")?;
             let context = Context::load(&args.location());
             writable(&context)?;
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             let uploader = ops::resolve_uploader_id(&operands[0]).map_err(|_| {
                 Failure::usage("Unknown uploader type. See: sharexcli providers list")
             })?;
@@ -835,7 +840,7 @@ fn instance(args: &Args, sub: &str) -> Result<Report, Failure> {
             }
             let context = Context::load(&args.location());
             writable(&context)?;
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             let table = context.routes.snapshot();
             let found = find_instance(&table, query)?.clone();
             let known_secrets: Vec<String> = load_instance_secrets(&context.secrets, found.secret_ref.as_deref())
@@ -851,7 +856,7 @@ fn instance(args: &Args, sub: &str) -> Result<Report, Failure> {
             let operands = args.operands(2, 1, 2, "instance duplicate <source> [new-name]")?;
             let context = Context::load(&args.location());
             writable(&context)?;
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             find_instance(&context.routes.snapshot(), &operands[0])?;
             let copy = change(&context, |t, secrets| {
                 t.duplicate_instance(&operands[0], operands.get(1).map(String::as_str), Some(secrets))
@@ -877,7 +882,7 @@ fn instance(args: &Args, sub: &str) -> Result<Report, Failure> {
             let query = &args.operands(2, 1, 1, "instance remove <instance> [--replace-with <other>]")?[0];
             let context = Context::load(&args.location());
             writable(&context)?;
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             let removed = find_instance(&context.routes.snapshot(), query)?.clone();
             change(&context, |t, secrets| t.remove_instance(query, args.value("--replace-with"), Some(secrets)))?;
             Ok(Report::ok(
@@ -931,7 +936,7 @@ fn route(args: &Args, sub: &str) -> Result<Report, Failure> {
             let operands = args.operands(2, 2, 2, "route set <extension|file-type> <uploader|instance>")?;
             let context = Context::load(&args.location());
             writable(&context)?;
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             let set = ops::set_route(&context, &operands[0], &operands[1]).map_err(store_failure)?;
             let out = match &set {
                 ops::RouteSet::FileType { name, instance } => json!({ "fileType": name, "destination": instance }),
@@ -956,7 +961,7 @@ fn route(args: &Args, sub: &str) -> Result<Report, Failure> {
             args.allow("route explain", &["--as-file"])?;
             let file = &args.operands(2, 1, 1, "route explain [--as-file] <file>")?[0];
             let context = Context::load(&args.location());
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             let name = file_name_of(file).unwrap_or_else(|| file.clone());
             let kind = ops::data_kind_for(Path::new(&name), &context.app_config, args.has("--as-file"));
             let table = context.routes.snapshot();
@@ -992,7 +997,7 @@ fn route(args: &Args, sub: &str) -> Result<Report, Failure> {
                 return Err(Failure::usage("Give either --apply or --repair-hotkeys."));
             }
             let context = Context::load(&args.location());
-            let _extensions = extensions_or_fail()?;
+            let _extensions = extensions_or_fail(&context.paths)?;
             match ops::migrate(&context, args.has("--apply"), args.has("--repair-hotkeys")) {
                 Ok(ops::Migration::Preview { summary }) => Ok(Report::ok(
                     format!("{summary}Dry run only. Pass --apply to write."),
@@ -1019,8 +1024,8 @@ fn providers(args: &Args, sub: &str) -> Result<Report, Failure> {
     }
     args.allow("providers list", &[])?;
     args.operands(2, 0, 0, "providers list")?;
-    // The extensions folder is the app's, wherever this run keeps its settings.
-    let _extensions = extensions_or_fail()?;
+    let paths = sharex_core::AppPaths::app_settings(&args.location());
+    let _extensions = extensions_or_fail(&paths)?;
     let mut lines = Vec::new();
     let mut list = Vec::new();
     for provider in extensions::list_providers() {
@@ -1095,7 +1100,7 @@ fn doctor(args: &Args) -> Result<Report, Failure> {
     args.allow("doctor", &[])?;
     args.operands(1, 0, 0, "doctor")?;
     let context = Context::load(&args.location());
-    let extensions_started = start_extensions();
+    let extensions_started = start_extensions(&context.paths);
     let store_error = context.secrets.get("sharexcli:doctor").err().map(|e| e.to_string());
     let disabled = ops::upload_disabled_message(&context);
     let table = context.routes.snapshot();

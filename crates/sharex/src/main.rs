@@ -187,9 +187,14 @@ fn main() -> impl std::process::Termination {
     if try_diagnose(&raw_args) {
         std::process::exit(0);
     }
-    let extra_ext_dir = sharex_core::paths::default_personal_folder()
-        .join("extensions")
-        .join("destinations");
+    let app_paths = sharex_core::paths::AppPaths::app_settings(&raw_args);
+    let extra_ext_dir = if app_paths.portable {
+        app_paths.personal_folder.clone()
+    } else {
+        sharex_core::paths::default_personal_folder()
+    }
+    .join("extensions")
+    .join("destinations");
     let _destination_extensions =
         match sharex_destination_extensions::DestinationExtensionRuntime::start_default(Some(&extra_ext_dir)) {
             Ok(rt) => {

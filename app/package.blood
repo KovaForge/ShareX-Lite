@@ -5,6 +5,8 @@ Package {
     src: "."
     entry: "sharex_lite.main"
     deps: [
+        Dep { name: "annotations", caps: [] }
+        Dep { name: "hotkeys", caps: [] }
         Dep { name: "settings", caps: [.Env, .Fs] }
         Dep { name: "storage", caps: [.Clock, .Env, .Fs] }
         Dep { name: "clipboard", caps: [.Env, .Fs, .Process] }

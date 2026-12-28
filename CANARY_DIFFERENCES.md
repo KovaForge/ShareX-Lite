@@ -2,7 +2,7 @@
 
 `ShareX-Canary` is our friendly bleeding-edge testbed for trying out new ShareX architecture and UX ideas, starting with Native Shell (NSH). It runs alongside `ShareX-GPUI` (on the `rust` branch), which is the GPUI release line where proven changes ship to users.
 
-**Last updated:** 2026-12-27
+**Last updated:** 2026-12-28
 
 ## At a Glance
 
@@ -12,7 +12,7 @@
 | **Primary Branch & Version** | `develop`, `v0.5.1` | `rust`, `v0.4.1` |
 | **UI Engine** | Native Shell (`ShareX/nsh` `v0.11.0+sharex.1`), pure-Rust main UI + headless QuickJS (`js-core`) for NSH 0.11 Destination Extensions | `gpui-kit` `1.0.0` + `gpui-fast` custom-drawn UI |
 | **UI Crates** | 10 `sharex-nsh-*` crates (GPUI crates removed in PR #2033; `sharex-nsh-video-trimmer`, `sharex-nsh-video-editor`, `sharex-nsh-audio-editor` and `sharex-nsh-media-ui` added) | 8 GPUI crates (`sharex-ui`, `sharex-region`, `sharex-editor`, `sharex-history-ui`, `sharex-photo-editor-ui`, `sharex-video-editor-ui`, `sharex-app`, `sharex-panic`) |
-| **App Identity & Icon** | Dedicated ShareX Rust NSH icon (PR #2035), `sharex-canary` data dir, and side-by-side `ShareX Canary` Windows installer (`AppId`, folder, shortcuts, and mutex) | Standard ShareX GPUI icon, data dir, and `ShareX` Windows installer |
+| **App Identity & Icon** | Dedicated ShareX Rust NSH icon (PR #2035), `sharex-canary` data dir (portable builds isolate settings in `<launcher_or_exe_dir>/ShareX`), and side-by-side `ShareX Canary` Windows installer (`AppId`, folder, shortcuts, and mutex) | Standard ShareX GPUI icon, data dir, and `ShareX` Windows installer |
 | **Update Experience** | Chrome-style automatic background checks (15 s after startup + every 5 hours), silent A/B staging, top-right header & tray `Restart to update` pill, inline About panel, and GPU restart FX | Shares `sharex-updater` slots and manifests underneath while prompting Yes/No before downloading |
 | **History Workspace** | Unified workspace combining Main, History, and Image History with SQLite WAL paging (PR #2037, shipped) | Separate Main, History, and Image History windows |
 | **Destination Settings** | Catalog-first, multi-instance 3-tab workspace with built-in ShareX import (PR #2038, shipped) | Classic provider-list destination settings |

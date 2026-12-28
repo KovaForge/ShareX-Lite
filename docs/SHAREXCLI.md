@@ -96,14 +96,15 @@ An error with `--json` is an object with a message and a stable code:
 
 ## Settings folder
 
-`sharexcli` reads and writes the files ShareX Canary uses, in `sharex-canary` in the local data folder
-(`~/.local/share/sharex-canary` on Linux): `ApplicationConfig.json`, `HotkeysConfig.json`, `UploadersConfig.json`,
-`FileTypeRoutes.json`, `known_hosts` and the secrets. A `Portable` file or `--portable` does not move them, and
-neither do the custom folder settings. `--sandbox` reads and writes none of them. `doctor` prints the folder. Sign-ins
-that need a browser are done in the app.
+`sharexcli` reads and writes the same folder ShareX Canary uses:
 
-Instances and routes added with an earlier build of `sharexcli` stayed in the personal folder (`Documents/ShareX`, or
-`ShareX` beside a portable install). Nothing moves them: add them again.
+- **Installed:** `sharex-canary` in the local data folder (`~/.local/share/sharex-canary` on Linux, `%LOCALAPPDATA%\sharex-canary` on Windows).
+- **Portable** (`Portable` file beside the executable/launcher, `--portable`, or `-p`): `ShareX` beside the executable or launcher root.
+- **Sandbox** (`--sandbox`): a temporary per-process folder (`sharex-canary-sandbox-<pid>`); reads and writes no settings or secrets. `--sandbox` always overrides portable mode.
+
+That folder holds `ApplicationConfig.json`, `HotkeysConfig.json`, `UploadersConfig.json`, `FileTypeRoutes.json`,
+`known_hosts` and the secrets. Custom folder settings do not move it. `doctor` prints the resolved folder. Sign-ins
+that need a browser are done in the app.
 
 ## Where it is
 

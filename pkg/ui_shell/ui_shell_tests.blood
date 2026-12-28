@@ -45,6 +45,11 @@ priv fn sample_config() -> ShellConfig {
         copy_to_clipboard: true,
         s3_enabled: false,
         s3_bucket: "",
+        s3_region: "us-east-1",
+        s3_endpoint: "",
+        s3_prefix: "shots/",
+        s3_custom_domain: "",
+        s3_path_style: false,
         region_hotkey: "PrintScreen",
         scrolling_hotkey: "Ctrl+Shift+PrintScreen",
         record_hotkey: "Shift+PrintScreen",
@@ -52,16 +57,10 @@ priv fn sample_config() -> ShellConfig {
     }
 }
 
-test "new_state initializes defaults and selects first item" {
-    let s = new_state(sample_config())
-    assert s.panel is .History
-    assert s.filter is .All
-    assert s.selected_id is .Some(1)
-    assert s.status_text == "Ready | 4 captures"
-
-    let empty = new_state(ShellConfig {
+priv fn empty_config() -> ShellConfig {
+    ShellConfig {
         version: "0.1.0",
-        save_folder: "",
+        save_folder: "/tmp/captures",
         copy_to_clipboard: false,
         s3_enabled: false,
         s3_bucket: "",
@@ -69,12 +68,40 @@ test "new_state initializes defaults and selects first item" {
         scrolling_hotkey: "Ctrl+Shift+PrintScreen",
         record_hotkey: "Shift+PrintScreen",
         items: [],
-    })
-    assert empty.selected_id is .None
-    assert empty.status_text == "Ready"
+    }
 }
 
-test "filter tabs partition images and videos cleanly" {
+test "new_state initializes defaults, draft, and selects first item" {
+    let s = new_state(sample_config())
+    assert s.panel is .History
+    assert s.filter is .All
+    assert s.search_query == ""
+    assert s.settings_error == ""
+    assert s.selected_id is .Some(1)
+    assert s.status_text == "Ready | 4 captures"
+    assert !is_settings_dirty(s)
+    assert s.draft.s3_region == "us-east-1"
+
+    let empty = new_state(empty_config())
+    assert empty.selected_id is .None
+    assert empty.status_text == "Ready"
+    assert empty.config.s3_region == ""
+    assert !empty.config.s3_path_style
+}
+
+test "empty state distinguishes no captures from filtered-empty" {
+    let empty = new_state(empty_config())
+    assert empty_state_title(empty) == "No captures yet"
+    assert empty_state_hint(empty).contains("Region Capture")
+
+    let populated = new_state(sample_config())
+    let _ = update_state(mut populated, .SetSearch { query: "does-not-exist" })
+    assert filtered_items(populated).is_empty()
+    assert empty_state_title(populated) == "No captures match this filter"
+    assert empty_state_hint(populated).contains("clearing the search")
+}
+
+test "filter tabs and case-insensitive search combine cleanly" {
     let s = new_state(sample_config())
     assert filtered_items(s).len() == 4
 
@@ -84,60 +111,153 @@ test "filter tabs partition images and videos cleanly" {
     assert images[0].id == 1
     assert images[1].id == 2
 
-    let _ = update_state(mut s, .SetFilter { tab: .Videos })
-    let videos = filtered_items(s)
-    assert videos.len() == 2
-    assert videos[0].id == 3
-    assert videos[1].id == 4
+    let _ = update_state(mut s, .SetSearch { query: "SCROLL" })
+    let scroll_hits = filtered_items(s)
+    assert scroll_hits.len() == 1
+    assert scroll_hits[0].id == 2
 
+    let _ = update_state(mut s, .SetFilter { tab: .Videos })
+    assert filtered_items(s).is_empty()
+
+    let _ = update_state(mut s, .SetSearch { query: "MP4" })
+    let mp4_hits = filtered_items(s)
+    assert mp4_hits.len() == 1
+    assert mp4_hits[0].id == 3
+
+    let _ = update_state(mut s, .SetSearch { query: "" })
     let _ = update_state(mut s, .SetFilter { tab: .All })
     assert filtered_indices(s).len() == 4
 }
 
-test "panel switching, selection, and actions update state" {
+test "history selection, quick actions, delete, and prepend_item work" {
     let s = new_state(sample_config())
 
-    assert update_state(mut s, .ShowPanel { tab: .Settings }) is .None
-    assert s.panel is .Settings
+    assert update_state(mut s, .SelectItem { id: 2 }) is .ItemSelected { id: 2 }
+    assert selected_item(s) is .Some(HistoryItem { id: 2, .. })
 
-    assert update_state(mut s, .ToggleCopyToClipboard) is .ClipboardToggled { enabled: false }
-    assert !s.config.copy_to_clipboard
-
+    assert update_state(mut s, .CopySelectedImage) is .CopyImage {
+        id: 2,
+        path: "/tmp/captures/scroll_2.png",
+    }
+    assert update_state(mut s, .CopySelectedPath) is .CopyPath {
+        id: 2,
+        path: "/tmp/captures/scroll_2.png",
+    }
     assert update_state(mut s, .OpenSaveFolder) is .OpenFolder { path: "/tmp/captures" }
-    assert update_state(mut s, .SelectItem { id: 3 }) is .ItemSelected { id: 3 }
+
+    assert update_state(mut s, .DeleteSelected) is .DeleteItem {
+        id: 2,
+        path: "/tmp/captures/scroll_2.png",
+    }
+    assert s.config.items.len() == 3
     assert s.selected_id is .Some(3)
 
-    assert update_state(mut s, .TriggerRegionCapture) is .RegionCapture
-    assert update_state(mut s, .TriggerScrollingCapture) is .ScrollingCapture
-    assert update_state(mut s, .TriggerRecord) is .Record
+    prepend_item(mut s, HistoryItem {
+        id: 99,
+        title: "Fresh capture",
+        kind_label: "Region",
+        timestamp_label: "2026-12-29 07:45",
+        file_path: "/tmp/captures/fresh_99.png",
+        dimensions_label: "500x300",
+        remote_url: "",
+    })
+    assert s.config.items.len() == 4
+    assert s.config.items[0].id == 99
+    assert s.selected_id is .Some(99)
 
-    assert update_state(mut s, .ShowPanel { tab: .History }) is .None
-    assert s.panel is .History
+    set_status(mut s, "Saved fresh capture")
+    assert s.status_text == "Saved fresh capture"
+
+    let empty = new_state(empty_config())
+    assert update_state(mut empty, .CopySelectedImage) is .None
+    assert update_state(mut empty, .CopySelectedPath) is .None
+    assert update_state(mut empty, .DeleteSelected) is .None
 }
 
-test "headless draw renders history, empty, and settings views" {
+test "settings draft validates hotkeys, rejects conflicts, and emits canonical save" {
     let s = new_state(sample_config())
-    let v_hist = ui.View.new<Msg>(64, 920.0, 620.0)
-    draw(s, mut v_hist)
-    assert v_hist.node_count() > 10
+    assert update_state(mut s, .ShowPanel { tab: .Settings }) is .None
 
-    let _ = update_state(mut s, .ShowPanel { tab: .Settings })
-    let v_set = ui.View.new<Msg>(64, 920.0, 620.0)
-    draw(s, mut v_set)
-    assert v_set.node_count() > 8
+    let _ = update_state(mut s, .SetSaveFolder { value: "  /tmp/out  " })
+    let _ = update_state(mut s, .ToggleCopyToClipboard)
+    let _ = update_state(mut s, .ToggleS3Enabled)
+    let _ = update_state(mut s, .SetS3Bucket { value: " demo-bucket " })
+    let _ = update_state(mut s, .SetS3Region { value: " auto " })
+    let _ = update_state(mut s, .SetS3Endpoint { value: " https://s3.example.invalid " })
+    let _ = update_state(mut s, .SetS3Prefix { value: "captures/" })
+    let _ = update_state(mut s, .SetS3CustomDomain { value: "cdn.example.invalid" })
+    let _ = update_state(mut s, .ToggleS3PathStyle)
+    assert is_settings_dirty(s)
 
-    let empty = new_state(ShellConfig {
-        version: "0.1.0",
-        save_folder: "/tmp/captures",
-        copy_to_clipboard: true,
+    // Invalid hotkey fails without committing.
+    let _ = update_state(mut s, .SetRegionHotkey { value: "NotARealKey" })
+    assert update_state(mut s, .SaveSettings) is .None
+    assert !s.settings_error.is_empty()
+    assert s.config.region_hotkey == "PrintScreen"
+
+    // Conflicting hotkeys fail without committing.
+    let _ = update_state(mut s, .SetRegionHotkey { value: "ctrl+shift+p" })
+    let _ = update_state(mut s, .SetScrollingHotkey { value: "Shift+Control+P" })
+    assert update_state(mut s, .SaveSettings) is .None
+    assert s.settings_error.contains("same hotkey")
+
+    // Valid non-canonical hotkeys commit canonicalized strings.
+    let _ = update_state(mut s, .SetRegionHotkey { value: "alt+shift+1" })
+    let _ = update_state(mut s, .SetScrollingHotkey { value: "control+alt+2" })
+    let _ = update_state(mut s, .SetRecordHotkey { value: "shift+prtsc" })
+    let saved = update_state(mut s, .SaveSettings)
+    assert saved is .SaveSettings {
+        save_folder: "/tmp/out",
+        copy_to_clipboard: false,
         s3_enabled: true,
         s3_bucket: "demo-bucket",
-        region_hotkey: "PrintScreen",
-        scrolling_hotkey: "Ctrl+Shift+PrintScreen",
+        s3_region: "auto",
+        s3_endpoint: "https://s3.example.invalid",
+        s3_prefix: "captures/",
+        s3_custom_domain: "cdn.example.invalid",
+        s3_path_style: true,
+        region_hotkey: "Alt+Shift+1",
+        scrolling_hotkey: "Ctrl+Alt+2",
         record_hotkey: "Shift+PrintScreen",
-        items: [],
-    })
-    let v_empty = ui.View.new<Msg>(64, 920.0, 620.0)
+    }
+    assert s.settings_error == ""
+    assert !is_settings_dirty(s)
+    assert s.config.region_hotkey == "Alt+Shift+1"
+    assert s.config.scrolling_hotkey == "Ctrl+Alt+2"
+    assert s.config.record_hotkey == "Shift+PrintScreen"
+
+    // Reset restores saved values after unsaved draft edits.
+    let _ = update_state(mut s, .SetS3Bucket { value: "changed" })
+    assert is_settings_dirty(s)
+    assert update_state(mut s, .ResetSettingsDraft) is .None
+    assert s.draft.s3_bucket == "demo-bucket"
+    assert !is_settings_dirty(s)
+}
+
+test "headless draw renders history states and settings views" {
+    let s = new_state(sample_config())
+    let v_hist = ui.View.new<Msg>(96, 920.0, 620.0)
+    draw(s, mut v_hist)
+    assert v_hist.node_count() > 20
+
+    let _ = update_state(mut s, .SetSearch { query: "nomatch" })
+    let v_filtered_empty = ui.View.new<Msg>(96, 920.0, 620.0)
+    draw(s, mut v_filtered_empty)
+    assert v_filtered_empty.node_count() > 10
+
+    let empty = new_state(empty_config())
+    let v_empty = ui.View.new<Msg>(96, 920.0, 620.0)
     draw(empty, mut v_empty)
-    assert v_empty.node_count() > 8
+    assert v_empty.node_count() > 10
+
+    let _ = update_state(mut s, .ShowPanel { tab: .Settings })
+    let v_set = ui.View.new<Msg>(96, 920.0, 620.0)
+    draw(s, mut v_set)
+    assert v_set.node_count() > 20
+
+    let _ = update_state(mut s, .SetRegionHotkey { value: "" })
+    let _ = update_state(mut s, .SaveSettings)
+    let v_err = ui.View.new<Msg>(96, 920.0, 620.0)
+    draw(s, mut v_err)
+    assert v_err.node_count() > v_set.node_count()
 }

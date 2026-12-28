@@ -36,23 +36,62 @@ pub struct ShellConfig {
     pub copy_to_clipboard: bool
     pub s3_enabled: bool
     pub s3_bucket: str
+    pub s3_region: str = ""
+    pub s3_endpoint: str = ""
+    pub s3_prefix: str = ""
+    pub s3_custom_domain: str = ""
+    pub s3_path_style: bool = false
     pub region_hotkey: str
     pub scrolling_hotkey: str
     pub record_hotkey: str
     pub items: Vec<HistoryItem>
 }
 
+/// Editable draft values shown in the Settings panel before saving.
+@derive(std.Eq, std.Show)
+pub struct SettingsDraft {
+    pub save_folder: str
+    pub copy_to_clipboard: bool
+    pub s3_enabled: bool
+    pub s3_bucket: str
+    pub s3_region: str
+    pub s3_endpoint: str
+    pub s3_prefix: str
+    pub s3_custom_domain: str
+    pub s3_path_style: bool
+    pub region_hotkey: str
+    pub scrolling_hotkey: str
+    pub record_hotkey: str
+}
+
 /// Messages emitted by controls inside the unified main window.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub enum Msg {
     TriggerRegionCapture
     TriggerScrollingCapture
     TriggerRecord
     ShowPanel { tab: PanelTab }
     SetFilter { tab: FilterTab }
+    SetSearch { query: str }
     SelectItem { id: i64 }
-    ToggleCopyToClipboard
+    CopySelectedImage
+    CopySelectedPath
+    DeleteSelected
     OpenSaveFolder
+    SetSaveFolder { value: str }
+    ToggleCopyToClipboard
+    ToggleS3Enabled
+    SetS3Bucket { value: str }
+    SetS3Region { value: str }
+    SetS3Endpoint { value: str }
+    SetS3Prefix { value: str }
+    SetS3CustomDomain { value: str }
+    ToggleS3PathStyle
+    SetRegionHotkey { value: str }
+    SetScrollingHotkey { value: str }
+    SetRecordHotkey { value: str }
+    SaveSettings
+    ResetSettingsDraft
 }
 
 /// Caller-observable outcome returned by `update_state`.
@@ -62,38 +101,60 @@ pub enum Action {
     RegionCapture
     ScrollingCapture
     Record
+    CopyImage { id: i64, path: str }
+    CopyPath { id: i64, path: str }
+    DeleteItem { id: i64, path: str }
     OpenFolder { path: str }
-    ClipboardToggled { enabled: bool }
     ItemSelected { id: i64 }
+    SaveSettings {
+        save_folder: str
+        copy_to_clipboard: bool
+        s3_enabled: bool
+        s3_bucket: str
+        s3_region: str
+        s3_endpoint: str
+        s3_prefix: str
+        s3_custom_domain: str
+        s3_path_style: bool
+        region_hotkey: str
+        scrolling_hotkey: str
+        record_hotkey: str
+    }
 }
 
 /// State owned by the unified main window.
 @derive(std.Eq, std.Show)
 pub struct ShellState {
     pub config: ShellConfig
+    pub draft: SettingsDraft
+    pub settings_error: str
     pub panel: PanelTab
     pub filter: FilterTab
+    pub search_query: str
     pub selected_id: Option<i64>
     pub status_text: str
 }
 
-priv fn to_lower_ascii(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            buf.push_byte(b + 32)
-        } else {
-            buf.push_byte(b)
-        }
-    }
-    buf.into_str() catch {
-        std.Malformed { .. } => s.clone()
+/// Copies editable settings values out of a `ShellConfig` into a fresh `SettingsDraft`.
+pub fn draft_from_config(config: ShellConfig) -> SettingsDraft {
+    SettingsDraft {
+        save_folder: config.save_folder.clone(),
+        copy_to_clipboard: config.copy_to_clipboard,
+        s3_enabled: config.s3_enabled,
+        s3_bucket: config.s3_bucket.clone(),
+        s3_region: config.s3_region.clone(),
+        s3_endpoint: config.s3_endpoint.clone(),
+        s3_prefix: config.s3_prefix.clone(),
+        s3_custom_domain: config.s3_custom_domain.clone(),
+        s3_path_style: config.s3_path_style,
+        region_hotkey: config.region_hotkey.clone(),
+        scrolling_hotkey: config.scrolling_hotkey.clone(),
+        record_hotkey: config.record_hotkey.clone(),
     }
 }
 
 priv fn is_video_label(kind_label: str) -> bool {
-    let low = to_lower_ascii(kind_label)
+    let low = std.text.ascii_lower_str(kind_label)
     low.contains("video") || low.contains("gif") || low.contains("mp4")
 }
 
@@ -105,8 +166,29 @@ priv fn matches_filter(item: HistoryItem, filter: FilterTab) -> bool {
     }
 }
 
+priv fn matches_search(item: HistoryItem, lowered_query: str) -> bool {
+    if lowered_query.is_empty() {
+        return true
+    }
+    let title = std.text.ascii_lower_str(item.title)
+    if title.contains(lowered_query) {
+        return true
+    }
+    let path = std.text.ascii_lower_str(item.file_path)
+    if path.contains(lowered_query) {
+        return true
+    }
+    let kind = std.text.ascii_lower_str(item.kind_label)
+    kind.contains(lowered_query)
+}
+
+priv fn matches_item(item: HistoryItem, filter: FilterTab, lowered_query: str) -> bool {
+    matches_filter(item, filter) && matches_search(item, lowered_query)
+}
+
 /// Builds the initial `ShellState` from `config`.
 pub fn new_state(move config: ShellConfig) -> ShellState {
+    let draft = draft_from_config(config)
     let selected_id: Option<i64> = if config.items.len() > 0 {
         .Some(config.items[0].id)
     } else {
@@ -122,29 +204,88 @@ pub fn new_state(move config: ShellConfig) -> ShellState {
     }
     ShellState {
         config: move config,
+        draft: move draft,
+        settings_error: "",
         panel: .History,
         filter: .All,
+        search_query: "",
         selected_id,
         status_text,
     }
 }
 
-/// Returns indices of history items visible under the current filter tab.
+/// Inserts a newly saved capture at the front of History and selects it.
+pub fn prepend_item(mut s: ShellState, move item: HistoryItem) {
+    let new_id = item.id
+    let old = std.mem.replace<Vec<HistoryItem>>(mut s.config.items, [])
+    let next: Vec<HistoryItem> = Vec.with_capacity(old.len() + 1)
+    next.push(move item)
+    for i in 0..old.len() {
+        next.push(old[i].clone())
+    }
+    s.config.items = move next
+    s.selected_id = .Some(new_id)
+}
+
+/// Updates the status bar text shown at the bottom of the main window.
+pub fn set_status(mut s: ShellState, text: str) {
+    s.status_text = text.clone()
+}
+
+/// Returns the currently selected history item, if one exists.
+pub fn selected_item(s: ShellState) -> Option<HistoryItem> {
+    let .Some(target_id) = s.selected_id else {
+        return .None
+    }
+    for i in 0..s.config.items.len() {
+        if s.config.items[i].id == target_id {
+            return .Some(s.config.items[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns true when the Settings draft differs from the committed configuration.
+pub fn is_settings_dirty(s: ShellState) -> bool {
+    s.draft != draft_from_config(s.config)
+}
+
+/// Returns the empty-state heading for the History panel.
+pub fn empty_state_title(s: ShellState) -> str {
+    if s.config.items.is_empty() {
+        "No captures yet"
+    } else {
+        "No captures match this filter"
+    }
+}
+
+/// Returns the empty-state helper hint for the History panel.
+pub fn empty_state_hint(s: ShellState) -> str {
+    if s.config.items.is_empty() {
+        "Use Region Capture, Scrolling Capture, or Record GIF/MP4 above."
+    } else {
+        "Try clearing the search query or switching to All."
+    }
+}
+
+/// Returns indices of history items visible under the current filter tab and search query.
 pub fn filtered_indices(s: ShellState) -> Vec<u64> {
+    let lowered_query = std.text.ascii_lower_str(s.search_query.trim())
     let out: Vec<u64> = []
     for i in 0..s.config.items.len() {
-        if matches_filter(s.config.items[i], s.filter) {
+        if matches_item(s.config.items[i], s.filter, lowered_query) {
             out.push(i)
         }
     }
     out
 }
 
-/// Returns cloned history items visible under the current filter tab.
+/// Returns cloned history items visible under the current filter tab and search query.
 pub fn filtered_items(s: ShellState) -> Vec<HistoryItem> {
+    let lowered_query = std.text.ascii_lower_str(s.search_query.trim())
     let out: Vec<HistoryItem> = []
     for i in 0..s.config.items.len() {
-        if matches_filter(s.config.items[i], s.filter) {
+        if matches_item(s.config.items[i], s.filter, lowered_query) {
             out.push(s.config.items[i].clone())
         }
     }
@@ -159,26 +300,160 @@ priv fn filter_label(tab: FilterTab) -> str {
     }
 }
 
+priv fn action_label(action: hotkeys.Action) -> str {
+    match action {
+        .RegionCapture => "Region Capture"
+        .ScrollingCapture => "Scrolling Capture"
+        .VideoRecording => "Record GIF/MP4"
+    }
+}
+
+priv fn hotkey_error_text(field_label: str, err: hotkeys.Error) -> str {
+    match err {
+        .Empty => "$field_label cannot be empty."
+        .EmptyPart => "$field_label has an empty modifier or key part."
+        .MissingKey => "$field_label must include a non-modifier key."
+        .MultipleKeys => "$field_label can only include one main key."
+        .UnknownKey => "$field_label uses an unsupported key name."
+        .RepeatedModifier => "$field_label repeats a modifier key."
+        .Conflict { first, second } => {
+            "${action_label(first)} and ${action_label(second)} share the same hotkey."
+        }
+    }
+}
+
+priv fn find_item_index(items: [HistoryItem], target_id: i64) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == target_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_selected_item(mut s: ShellState) -> Option<HistoryItem> {
+    let .Some(target_id) = s.selected_id else {
+        return .None
+    }
+    let .Some(remove_idx) = find_item_index(s.config.items, target_id) else {
+        s.selected_id = .None
+        return .None
+    }
+    let removed = s.config.items.remove(remove_idx) catch {
+        NotFound => return .None
+    }
+    if s.config.items.is_empty() {
+        s.selected_id = .None
+    } else if remove_idx < s.config.items.len() {
+        s.selected_id = .Some(s.config.items[remove_idx].id)
+    } else {
+        s.selected_id = .Some(s.config.items[s.config.items.len() - 1].id)
+    }
+    .Some(move removed)
+}
+
+priv fn apply_save_settings(mut s: ShellState) -> Action {
+    let reg_chord = hotkeys.parse(s.draft.region_hotkey) catch {
+        err => {
+            s.settings_error = hotkey_error_text("Region Capture hotkey", err)
+            s.status_text = "Fix invalid hotkey settings"
+            return .None
+        }
+    }
+    let scr_chord = hotkeys.parse(s.draft.scrolling_hotkey) catch {
+        err => {
+            s.settings_error = hotkey_error_text("Scrolling Capture hotkey", err)
+            s.status_text = "Fix invalid hotkey settings"
+            return .None
+        }
+    }
+    let rec_chord = hotkeys.parse(s.draft.record_hotkey) catch {
+        err => {
+            s.settings_error = hotkey_error_text("Record GIF/MP4 hotkey", err)
+            s.status_text = "Fix invalid hotkey settings"
+            return .None
+        }
+    }
+
+    let reg_canon = hotkeys.format(reg_chord)
+    let scr_canon = hotkeys.format(scr_chord)
+    let rec_canon = hotkeys.format(rec_chord)
+
+    let bindings = hotkeys.Bindings {
+        capture: move reg_chord,
+        scrolling: move scr_chord,
+        recording: move rec_chord,
+    }
+    let check = hotkeys.validate(bindings)
+    if check is .Err(err) {
+        s.settings_error = hotkey_error_text("Hotkeys", err)
+        s.status_text = "Fix conflicting hotkey settings"
+        return .None
+    }
+
+    let save_folder = s.draft.save_folder.trim()
+    let copy_to_clipboard = s.draft.copy_to_clipboard
+    let s3_enabled = s.draft.s3_enabled
+    let s3_bucket = s.draft.s3_bucket.trim()
+    let s3_region = s.draft.s3_region.trim()
+    let s3_endpoint = s.draft.s3_endpoint.trim()
+    let s3_prefix = s.draft.s3_prefix.trim()
+    let s3_custom_domain = s.draft.s3_custom_domain.trim()
+    let s3_path_style = s.draft.s3_path_style
+
+    s.config.save_folder = save_folder.clone()
+    s.config.copy_to_clipboard = copy_to_clipboard
+    s.config.s3_enabled = s3_enabled
+    s.config.s3_bucket = s3_bucket.clone()
+    s.config.s3_region = s3_region.clone()
+    s.config.s3_endpoint = s3_endpoint.clone()
+    s.config.s3_prefix = s3_prefix.clone()
+    s.config.s3_custom_domain = s3_custom_domain.clone()
+    s.config.s3_path_style = s3_path_style
+    s.config.region_hotkey = reg_canon.clone()
+    s.config.scrolling_hotkey = scr_canon.clone()
+    s.config.record_hotkey = rec_canon.clone()
+
+    s.draft = draft_from_config(s.config)
+    s.settings_error = ""
+    s.status_text = "Settings saved"
+
+    .SaveSettings {
+        save_folder,
+        copy_to_clipboard,
+        s3_enabled,
+        s3_bucket,
+        s3_region,
+        s3_endpoint,
+        s3_prefix,
+        s3_custom_domain,
+        s3_path_style,
+        region_hotkey: reg_canon,
+        scrolling_hotkey: scr_canon,
+        record_hotkey: rec_canon,
+    }
+}
+
 /// Applies one UI message to `s` and returns the corresponding host action.
 pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
     match move msg {
         .TriggerRegionCapture => {
-            s.status_text = "Region capture requested (Stage 2 overlay)"
+            s.status_text = "Region capture requested"
             .RegionCapture
         }
         .TriggerScrollingCapture => {
-            s.status_text = "Scrolling capture requested (Stage 3)"
+            s.status_text = "Scrolling capture requested"
             .ScrollingCapture
         }
         .TriggerRecord => {
-            s.status_text = "Video recording (GIF/MP4) requested (Stage 3)"
+            s.status_text = "Video recording (GIF/MP4) requested"
             .Record
         }
         .ShowPanel { tab } => {
             s.panel = tab
             s.status_text = match tab {
                 .History => "Viewing capture history"
-                .Settings => "Viewing settings summary"
+                .Settings => "Editing settings"
             }
             .None
         }
@@ -188,20 +463,44 @@ pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
             s.status_text = "Filter: ${filter_label(tab)} ($visible shown)"
             .None
         }
+        .SetSearch { query } => {
+            s.search_query = move query
+            let visible = filtered_indices(s).len()
+            if s.search_query.trim().is_empty() {
+                s.status_text = "Filter: ${filter_label(s.filter)} ($visible shown)"
+            } else {
+                s.status_text = "Search: $visible shown"
+            }
+            .None
+        }
         .SelectItem { id } => {
             s.selected_id = .Some(id)
             s.status_text = "Selected capture #$id"
             .ItemSelected { id }
         }
-        .ToggleCopyToClipboard => {
-            let next = !s.config.copy_to_clipboard
-            s.config.copy_to_clipboard = next
-            s.status_text = if next {
-                "Copy to clipboard enabled"
-            } else {
-                "Copy to clipboard disabled"
+        .CopySelectedImage => {
+            let .Some(item) = selected_item(s) else {
+                s.status_text = "No capture selected"
+                return .None
             }
-            .ClipboardToggled { enabled: next }
+            s.status_text = "Copy image requested: ${item.title}"
+            .CopyImage { id: item.id, path: item.file_path }
+        }
+        .CopySelectedPath => {
+            let .Some(item) = selected_item(s) else {
+                s.status_text = "No capture selected"
+                return .None
+            }
+            s.status_text = "Copy path requested: ${item.title}"
+            .CopyPath { id: item.id, path: item.file_path }
+        }
+        .DeleteSelected => {
+            let .Some(removed) = remove_selected_item(mut s) else {
+                s.status_text = "No capture selected"
+                return .None
+            }
+            s.status_text = "Deleted capture #${removed.id}"
+            .DeleteItem { id: removed.id, path: removed.file_path }
         }
         .OpenSaveFolder => {
             let path = s.config.save_folder.clone()
@@ -211,6 +510,73 @@ pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
                 "Save folder: $path"
             }
             .OpenFolder { path }
+        }
+        .SetSaveFolder { value } => {
+            s.draft.save_folder = move value
+            s.settings_error = ""
+            .None
+        }
+        .ToggleCopyToClipboard => {
+            s.draft.copy_to_clipboard = !s.draft.copy_to_clipboard
+            s.settings_error = ""
+            .None
+        }
+        .ToggleS3Enabled => {
+            s.draft.s3_enabled = !s.draft.s3_enabled
+            s.settings_error = ""
+            .None
+        }
+        .SetS3Bucket { value } => {
+            s.draft.s3_bucket = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetS3Region { value } => {
+            s.draft.s3_region = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetS3Endpoint { value } => {
+            s.draft.s3_endpoint = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetS3Prefix { value } => {
+            s.draft.s3_prefix = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetS3CustomDomain { value } => {
+            s.draft.s3_custom_domain = move value
+            s.settings_error = ""
+            .None
+        }
+        .ToggleS3PathStyle => {
+            s.draft.s3_path_style = !s.draft.s3_path_style
+            s.settings_error = ""
+            .None
+        }
+        .SetRegionHotkey { value } => {
+            s.draft.region_hotkey = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetScrollingHotkey { value } => {
+            s.draft.scrolling_hotkey = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetRecordHotkey { value } => {
+            s.draft.record_hotkey = move value
+            s.settings_error = ""
+            .None
+        }
+        .SaveSettings => apply_save_settings(mut s)
+        .ResetSettingsDraft => {
+            s.draft = draft_from_config(s.config)
+            s.settings_error = ""
+            s.status_text = "Settings changes discarded"
+            .None
         }
     }
 }
@@ -225,6 +591,22 @@ priv fn c_accent_soft() -> ui.Color { ui.Color.from_rgb(0x163246u32, 1.0) }
 priv fn c_text() -> ui.Color { ui.Color.from_rgb(0xe6edf3u32, 1.0) }
 priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x94a3b8u32, 1.0) }
 priv fn c_success() -> ui.Color { ui.Color.from_rgb(0x4ade80u32, 1.0) }
+priv fn c_danger() -> ui.Color { ui.Color.from_rgb(0xf87171u32, 1.0) }
+priv fn c_danger_soft() -> ui.Color { ui.Color.from_rgb(0x3b191cu32, 1.0) }
+priv fn c_warn() -> ui.Color { ui.Color.from_rgb(0xfbbf24u32, 1.0) }
+
+priv fn input_field_spec(mut v: ui.View<Msg>, w: ui.Sizing) -> ui.FieldSpec {
+    let st = v.style(
+        ui.Style.plain()
+            .with_bg(c_window_bg())
+            .with_border(1.0, c_border())
+            .with_color(c_text())
+            .with_radius(6.0)
+            .with_pad_xy(10.0, 6.0)
+            .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+    )
+    ui.FieldSpec { w, h: .Fixed { pt: 32.0 }, style: st }
+}
 
 priv fn draw_capture_action(
     mut v: ui.View<Msg>,
@@ -282,6 +664,30 @@ priv fn draw_tab_button(
                 .with_color(fg)
                 .with_radius(6.0)
                 .with_pad_xy(12.0, 5.0)
+                .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+        }
+    )
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn draw_action_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg: ui.Color,
+    border: ui.Color,
+    fg: ui.Color,
+    move msg: Msg,
+) {
+    let st = v.style(
+        ui.Style {
+            hover_bg: .Some(c_hover_bg()),
+            ..ui.Style.plain()
+                .with_bg(bg)
+                .with_border(1.0, border)
+                .with_color(fg)
+                .with_radius(6.0)
+                .with_pad_xy(12.0, 6.0)
                 .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
         }
     )
@@ -384,6 +790,83 @@ priv fn draw_history_row(
     }
 }
 
+priv fn draw_detail_kv(mut v: ui.View<Msg>, key: str, label: str, value: str, value_color: ui.Color) {
+    let label_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.0, ui.FACE_MEDIUM))
+            .with_color(c_muted())
+    )
+    let val_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_MONO))
+            .with_color(value_color)
+    )
+    v.col(key, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("k", label, label_st)
+        v.text("v", value, val_st)
+    }
+}
+
+priv fn draw_history_inspector(s: ShellState, mut v: ui.View<Msg>) {
+    let card_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_surface_bg())
+            .with_border(1.0, c_border())
+            .with_radius(8.0)
+            .with_pad_all(12.0)
+    )
+    let heading_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD))
+            .with_color(c_text())
+    )
+    let muted_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
+            .with_color(c_muted())
+    )
+    let badge_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_panel_bg())
+            .with_border(1.0, c_border())
+            .with_radius(4.0)
+            .with_pad_xy(6.0, 2.0)
+            .with_font(ui.Font.sized(10.5, ui.FACE_MEDIUM))
+            .with_color(c_accent())
+    )
+    v.col("inspector", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+        v.text("heading", "Details", heading_st)
+        match selected_item(s) {
+            .Some(item) => {
+                v.row("title_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("kind", item.kind_label, badge_st)
+                    v.text("title", item.title, heading_st)
+                }
+                draw_detail_kv(mut v, "ts", "Timestamp", item.timestamp_label, c_text())
+                draw_detail_kv(mut v, "dim", "Dimensions", item.dimensions_label, c_text())
+                draw_detail_kv(mut v, "path", "File Path", item.file_path, c_text())
+                if !item.remote_url.trim().is_empty() {
+                    draw_detail_kv(mut v, "url", "Remote URL", item.remote_url, c_success())
+                }
+                v.spacer("actions_gap", .Fill, .Fixed { pt: 4.0 })
+                v.row("copy_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    draw_action_button(mut v, "btn_copy_img", "Copy Image", c_accent_soft(), c_accent(), c_accent(), .CopySelectedImage)
+                    draw_action_button(mut v, "btn_copy_path", "Copy Path", c_panel_bg(), c_border(), c_text(), .CopySelectedPath)
+                }
+                v.row("file_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    draw_action_button(mut v, "btn_open_folder", "Open Folder", c_panel_bg(), c_border(), c_text(), .OpenSaveFolder)
+                    draw_action_button(mut v, "btn_delete", "Delete", c_danger_soft(), c_danger(), c_danger(), .DeleteSelected)
+                }
+            }
+            .None => {
+                v.col("no_selection", ui.Box { h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                    v.text("empty_inspector", "Select a capture to inspect details and actions.", muted_st)
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_history_panel(s: ShellState, mut v: ui.View<Msg>) {
     let indices = filtered_indices(s)
     let panel_st = v.style(
@@ -403,6 +886,7 @@ priv fn draw_history_panel(s: ShellState, mut v: ui.View<Msg>) {
             .with_font(ui.Font.sized(14.5, ui.FACE_SEMIBOLD))
             .with_color(c_text())
     )
+    let search_spec = input_field_spec(mut v, .Fill)
     v.col("history_panel", ui.Box { h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
         v.row("filter_bar", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("filters", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -410,43 +894,53 @@ priv fn draw_history_panel(s: ShellState, mut v: ui.View<Msg>) {
                 draw_tab_button(mut v, "flt_images", "Images", s.filter is .Images, .SetFilter { tab: .Images })
                 draw_tab_button(mut v, "flt_videos", "Videos", s.filter is .Videos, .SetFilter { tab: .Videos })
             }
+            v.field("search", "Search captures", s.search_query, search_spec) { move value =>
+                .SetSearch { query: move value }
+            }
             v.text("count", "${indices.len()} shown", count_st)
         }
-        if indices.is_empty() {
-            v.col("empty_state", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
-                v.text("empty_title", "No captures match this filter", empty_title_st)
-                v.text("empty_hint", "Use Region Capture, Scrolling Capture, or Record GIF/MP4 above.", count_st)
-            }
-        } else {
-            v.scroll("history_list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-                for i in 0..indices.len() {
-                    let item_idx = indices[i]
-                    let item = s.config.items[item_idx]
-                    let is_selected = match s.selected_id {
-                        .Some(id) => id == item.id
-                        .None => false
+        v.row("history_body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("list_col", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                if indices.is_empty() {
+                    v.col("empty_state", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text("empty_title", empty_state_title(s), empty_title_st)
+                        v.text("empty_hint", empty_state_hint(s), count_st)
                     }
-                    draw_history_row(mut v, i, item, is_selected)
+                } else {
+                    v.scroll("history_list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                        for i in 0..indices.len() {
+                            let item_idx = indices[i]
+                            let item = s.config.items[item_idx]
+                            let is_selected = match s.selected_id {
+                                .Some(id) => id == item.id
+                                .None => false
+                            }
+                            draw_history_row(mut v, i, item, is_selected)
+                        }
+                    }
                 }
             }
+            draw_history_inspector(s, mut v)
         }
     }
 }
 
-priv fn draw_kv_row(mut v: ui.View<Msg>, key: str, label: str, value: str, value_color: ui.Color) {
+priv fn draw_labeled_field(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    send: |move str| -> Msg,
+) {
     let label_st = v.style(
         ui.Style.plain()
-            .with_font(ui.Font.sized(12.5, ui.FACE_MEDIUM))
+            .with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM))
             .with_color(c_muted())
     )
-    let val_st = v.style(
-        ui.Style.plain()
-            .with_font(ui.Font.sized(12.5, ui.FACE_MONO))
-            .with_color(value_color)
-    )
-    v.row(key, ui.Box { h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("k", label, label_st)
-        v.text("v", value, val_st)
+    let spec = input_field_spec(mut v, .Fill)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("label", label, label_st)
+        v.field("input", label, value, spec, send)
     }
 }
 
@@ -456,45 +950,109 @@ priv fn draw_settings_panel(s: ShellState, mut v: ui.View<Msg>) {
             .with_bg(c_panel_bg())
             .with_border(1.0, c_border())
             .with_radius(8.0)
-            .with_pad_all(16.0)
+            .with_pad_all(14.0)
     )
     let section_st = v.style(
         ui.Style.plain()
-            .with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD))
+            .with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD))
             .with_color(c_text())
     )
-    let folder = if s.config.save_folder.trim().is_empty() {
-        "(not configured)"
-    } else {
-        s.config.save_folder
-    }
-    let s3_status = if s.config.s3_enabled {
-        if s.config.s3_bucket.trim().is_empty() {
-            "Enabled (no bucket set)"
-        } else {
-            "Enabled (${s.config.s3_bucket})"
-        }
-    } else {
-        "Disabled"
-    }
-    let s3_color = if s.config.s3_enabled { c_success() } else { c_muted() }
+    let hint_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.0, ui.FACE_REGULAR))
+            .with_color(c_muted())
+    )
+    let dirty_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM))
+            .with_color(c_warn())
+    )
+    let error_box_st = v.style(
+        ui.Style.plain()
+            .with_bg(c_danger_soft())
+            .with_border(1.0, c_danger())
+            .with_radius(6.0)
+            .with_pad_xy(12.0, 8.0)
+    )
+    let error_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            .with_color(c_danger())
+    )
+    let dirty = is_settings_dirty(s)
 
-    v.col("settings_panel", ui.Box { h: .Fill, gap: 14.0, style: panel_st }) { mut v =>
-        v.text("storage_heading", "Storage & Upload", section_st)
-        v.row("folder_row", ui.Box { h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            draw_kv_row(mut v, "save_folder", "Save Folder", folder, c_text())
-            draw_tab_button(mut v, "open_folder", "Open Folder", false, .OpenSaveFolder)
-        }
-        v.row("clipboard_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            ui.kit.switch(mut v, "copy_clipboard", "Copy captures to clipboard", s.config.copy_to_clipboard, .ToggleCopyToClipboard, .Dark)
-        }
-        draw_kv_row(mut v, "s3_status", "S3 Upload", s3_status, s3_color)
+    v.col("settings_panel", ui.Box { h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+        v.scroll("settings_scroll", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.text("storage_heading", "Storage & Clipboard", section_st)
+            v.row("folder_row", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
+                draw_labeled_field(mut v, "save_folder", "Save Folder", s.draft.save_folder) { move value =>
+                    .SetSaveFolder { value: move value }
+                }
+                draw_action_button(mut v, "open_folder", "Open Folder", c_surface_bg(), c_border(), c_text(), .OpenSaveFolder)
+            }
+            v.row("clipboard_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.switch(mut v, "copy_clipboard", "Copy captures to clipboard", s.draft.copy_to_clipboard, .ToggleCopyToClipboard, .Dark)
+            }
 
-        v.spacer("divider_gap", .Fill, .Fixed { pt: 6.0 })
-        v.text("hotkeys_heading", "Hotkeys (Minimal)", section_st)
-        draw_kv_row(mut v, "hk_region", "Region Capture", s.config.region_hotkey, c_accent())
-        draw_kv_row(mut v, "hk_scrolling", "Scrolling Capture", s.config.scrolling_hotkey, c_accent())
-        draw_kv_row(mut v, "hk_record", "Record GIF/MP4", s.config.record_hotkey, c_accent())
+            v.spacer("s3_gap", .Fill, .Fixed { pt: 4.0 })
+            v.text("s3_heading", "S3 Upload", section_st)
+            v.row("s3_toggle_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.switch(mut v, "s3_enabled", "Enable S3 upload", s.draft.s3_enabled, .ToggleS3Enabled, .Dark)
+            }
+            v.text("s3_creds_hint", "Credentials read from SHAREX_S3_ACCESS_KEY_ID and SHAREX_S3_SECRET_ACCESS_KEY", hint_st)
+            v.row("s3_row_1", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                draw_labeled_field(mut v, "s3_bucket", "Bucket", s.draft.s3_bucket) { move value =>
+                    .SetS3Bucket { value: move value }
+                }
+                draw_labeled_field(mut v, "s3_region", "Region", s.draft.s3_region) { move value =>
+                    .SetS3Region { value: move value }
+                }
+            }
+            v.row("s3_row_2", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                draw_labeled_field(mut v, "s3_endpoint", "Endpoint", s.draft.s3_endpoint) { move value =>
+                    .SetS3Endpoint { value: move value }
+                }
+                draw_labeled_field(mut v, "s3_prefix", "Object Prefix", s.draft.s3_prefix) { move value =>
+                    .SetS3Prefix { value: move value }
+                }
+            }
+            v.row("s3_row_3", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
+                draw_labeled_field(mut v, "s3_domain", "Custom Domain", s.draft.s3_custom_domain) { move value =>
+                    .SetS3CustomDomain { value: move value }
+                }
+                ui.kit.switch(mut v, "s3_path_style", "Use path-style URLs", s.draft.s3_path_style, .ToggleS3PathStyle, .Dark)
+            }
+
+            v.spacer("hk_gap", .Fill, .Fixed { pt: 4.0 })
+            v.text("hotkeys_heading", "Hotkeys", section_st)
+            v.row("hk_row", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                draw_labeled_field(mut v, "hk_region", "Region Capture", s.draft.region_hotkey) { move value =>
+                    .SetRegionHotkey { value: move value }
+                }
+                draw_labeled_field(mut v, "hk_scrolling", "Scrolling Capture", s.draft.scrolling_hotkey) { move value =>
+                    .SetScrollingHotkey { value: move value }
+                }
+                draw_labeled_field(mut v, "hk_record", "Record GIF/MP4", s.draft.record_hotkey) { move value =>
+                    .SetRecordHotkey { value: move value }
+                }
+            }
+        }
+        if !s.settings_error.trim().is_empty() {
+            v.row("settings_error", ui.Box { h: .Hug, gap: 8.0, style: error_box_st }) { mut v =>
+                v.text("error_text", s.settings_error, error_st)
+            }
+        }
+        v.row("settings_actions", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            if dirty {
+                v.text("dirty_hint", "Unsaved changes", dirty_st)
+            } else {
+                v.text("saved_hint", "All changes saved", hint_st)
+            }
+            v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_action_button(mut v, "btn_reset", "Reset", c_surface_bg(), c_border(), c_text(), .ResetSettingsDraft)
+                draw_action_button(mut v, "btn_save", "Save Settings", c_accent_soft(), c_accent(), c_accent(), .SaveSettings)
+            }
+        }
     }
 }
 

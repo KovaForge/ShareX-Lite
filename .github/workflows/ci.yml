@@ -18,20 +18,23 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux (Blood 0.0.25)
+    name: Linux (Blood 0.0.25 + wgpu-native v29)
     runs-on: ubuntu-24.04
     env:
       BLOOD_VERSION: "0.0.25"
-      BLOOD_CC: clang-19
+      WGPU_VERSION: "v29.0.1.1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
-      - name: Install Clang 19 and Linux UI libraries
+      - name: Install Clang 19, Linux UI libraries, and wgpu-native v29
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-19 \
+            pkg-config \
+            unzip \
             libwayland-dev \
             libxkbcommon-dev \
             libx11-dev \
@@ -41,6 +44,21 @@ jobs:
             libharfbuzz-dev \
             libfreetype-dev \
             libfontconfig1-dev
+
+          mkdir -p "$RUNNER_TEMP/wgpu"
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
+          sudo cp "$RUNNER_TEMP/wgpu/include/webgpu/"* /usr/local/include/webgpu/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
+          sudo ldconfig
+
+          cat > "$RUNNER_TEMP/wgpu-cc" <<'WRAPPER'
+          #!/bin/sh
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/usr/local/lib "$@"
+          WRAPPER
+          chmod +x "$RUNNER_TEMP/wgpu-cc"
+          echo "BLOOD_CC=$RUNNER_TEMP/wgpu-cc" >> "$GITHUB_ENV"
 
       - name: Install Blood 0.0.25 (SHA-256 verified)
         run: |
@@ -76,10 +94,13 @@ jobs:
       - name: Run unit tests
         run: blood test
 
-      - name: Build sharex-lite binary
+      - name: Build sharex-lite binary with wgpu-native
         run: |
+          set -euo pipefail
           mkdir -p build
           blood build sharex_lite.main -o build/sharex-lite
+          ldd ./build/sharex-lite | grep -q "libwgpu_native.so"
+          cp /usr/local/lib/libwgpu_native.so build/libwgpu_native.so
 
       - name: Smoke test sharex-lite binary
         run: |

@@ -6149,6 +6149,7 @@ dependencies = [
  "nsh-engine",
  "nsh-testing",
  "serde_json",
+ "sha2",
  "sharex-annotate",
  "sharex-background-remover",
  "sharex-capture",

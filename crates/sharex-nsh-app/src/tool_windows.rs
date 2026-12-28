@@ -49,7 +49,9 @@ pub struct ToolHub {
     pub clipboard_viewer_rev: Signal<u64>,
     pub image_effects_open: Signal<bool>,
     pub image_effects_rev: Signal<u64>,
+    pub image_effects_presets_rev: Signal<u64>,
     pub image_effects_initial_image: Signal<Option<Arc<RgbaImage>>>,
+    pub image_effects_browser_open: Signal<bool>,
     pub image_effects_packager_open: Signal<bool>,
     pub image_effects_packager_preset: Signal<Option<sharex_core::image_effects::ImageEffectPreset>>,
     // Slice 1b: batch image tools, metadata, and image viewer
@@ -157,7 +159,9 @@ impl ToolHub {
             clipboard_viewer_rev: signal(0),
             image_effects_open: signal(false),
             image_effects_rev: signal(0),
+            image_effects_presets_rev: signal(0),
             image_effects_initial_image: signal(None),
+            image_effects_browser_open: signal(false),
             image_effects_packager_open: signal(false),
             image_effects_packager_preset: signal(None),
             image_resizer_open: signal(false),
@@ -464,6 +468,7 @@ pub(crate) fn all_tool_windows(store: AppStore) -> impl IntoElement {
         .child(lazy_window(move || t.bg_remover_open.get(), move || crate::tool_background_remover::background_remover_window(store)))
         .child(lazy_window(move || t.clipboard_viewer_open.get(), move || crate::tool_clipboard_viewer::clipboard_viewer_window(store)))
         .child(lazy_window(move || t.image_effects_open.get(), move || crate::tool_image_effects::image_effects_window(store)))
+        .child(lazy_window(move || t.image_effects_browser_open.get(), move || crate::image_effects_browser::image_effects_browser_window(store)))
         .child(lazy_window(move || t.image_effects_packager_open.get(), move || crate::tool_image_effects::image_effects_packager_window(store)))
         .child(lazy_window(move || t.image_resizer_open.get(), move || crate::tool_image_batch::image_resizer_window(store)))
         .child(lazy_window(move || t.image_converter_open.get(), move || crate::tool_image_batch::image_converter_window(store)))

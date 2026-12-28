@@ -70,6 +70,7 @@ mod tool_color_picker;
 mod tool_hash_checker;
 mod tool_image_batch;
 mod tool_image_compose;
+mod image_effects_browser;
 mod tool_image_effects;
 mod tool_metadata_viewer;
 mod tool_network_analyze;
@@ -127,6 +128,10 @@ pub fn App() -> impl IntoElement {
     if !headless {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let startup = sharex_core::paths::AppPaths::detect_startup(&args);
+        sharex_core::paths::set_sharex_special_folders(vec![(
+            "ShareXImageEffects".to_owned(),
+            startup.paths.image_effects_folder(),
+        )]);
         about_window::set_portable(startup.paths.portable);
         debug_menu::configure_debug_log_file(&startup.paths);
         updater_service::confirm_running_slot_healthy();

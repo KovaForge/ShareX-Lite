@@ -1045,8 +1045,14 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
     let busy_loading_effect = signal(Option::<String>::None);
     let action_status = signal(String::new());
     let previews = signal_with(PreviewCache::default(), SignalEquals::Never);
-    let preview_inflight = signal(HashSet::<String>::new());
+    // Non-reactive set so queueing previews inside `dynamic(...)` never triggers re-entrant signal writes.
+    let preview_inflight = std::rc::Rc::new(std::cell::RefCell::new(HashSet::<String>::new()));
     let fetch_started = signal(false);
+    // Run async tasks under the app owner (outside `dynamic(...)`) so reactive redraws never cancel them.
+    let task_owner = store
+        .app_owner
+        .filter(nsh_core::element::Owner::is_live)
+        .unwrap_or_else(nsh_core::element::Owner::current);
 
     let cache = CacheStore::default_dir().map(CacheStore::new);
 
@@ -1063,57 +1069,61 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
             loaded_names.set(loaded_catalog_files());
             let cache_bg = cache.clone();
             let proxy = crate::store_settings::job_proxy();
-            let job = blocking(move || load_catalog(cache_bg.as_ref(), proxy));
-            spawn(async move {
-                match job.await {
-                    Ok(Ok(loaded)) => {
-                        offline.set(loaded.offline);
-                        let first_name = loaded.catalog.effects.first().map(|e| e.name.clone());
-                        catalog.set(Some(loaded.catalog));
-                        if selected_name.with_untracked(|s| s.is_none()) {
-                            selected_name.set(first_name);
+            task_owner.run(|| {
+                let job = blocking(move || load_catalog(cache_bg.as_ref(), proxy));
+                spawn(async move {
+                    match job.await {
+                        Ok(Ok(loaded)) => {
+                            offline.set(loaded.offline);
+                            let first_name = loaded.catalog.effects.first().map(|e| e.name.clone());
+                            catalog.set(Some(loaded.catalog));
+                            if selected_name.with_untracked(|s| s.is_none()) {
+                                selected_name.set(first_name);
+                            }
+                            error_msg.set(None);
                         }
-                        error_msg.set(None);
+                        Ok(Err(err)) => {
+                            error_msg.set(Some(format_error_for_user(&err)));
+                        }
+                        Err(err) => {
+                            error_msg.set(Some(
+                                tr(s::ImageEffectsBrowserWindow_Error)
+                                    .replace("{0}", &err.to_string()),
+                            ));
+                        }
                     }
-                    Ok(Err(err)) => {
-                        error_msg.set(Some(format_error_for_user(&err)));
-                    }
-                    Err(err) => {
-                        error_msg.set(Some(
-                            tr(s::ImageEffectsBrowserWindow_Error).replace("{0}", &err.to_string()),
-                        ));
-                    }
-                }
-                loading.set(false);
+                    loading.set(false);
+                });
             });
         }
     };
 
     let request_preview = {
         let cache = cache.clone();
+        let preview_inflight = preview_inflight.clone();
         move |plain_name: String, protected: Option<String>| {
             let already_done = previews.with_untracked(|m| m.contains(&plain_name));
-            let already_busy = preview_inflight.with_untracked(|s| {
-                s.contains(&plain_name) || s.len() >= 4
-            });
+            let already_busy = {
+                let busy = preview_inflight.borrow();
+                busy.contains(&plain_name) || busy.len() >= 4
+            };
             if already_done || already_busy {
                 return;
             }
-            preview_inflight.update(|s| {
-                s.insert(plain_name.clone());
-            });
+            preview_inflight.borrow_mut().insert(plain_name.clone());
             let cache_bg = cache.clone();
             let proxy = crate::store_settings::job_proxy();
             let key = plain_name.clone();
-            let job = blocking(move || fetch_preview_image(cache_bg.as_ref(), proxy, &key));
-            spawn(async move {
-                // Always record completion (even on failure) so the slot is freed and the queue advances.
-                let decoded = job.await.ok().flatten().map(Arc::new);
-                preview_inflight.update(|s| {
-                    s.remove(&plain_name);
-                });
-                previews.update(|m| {
-                    m.insert(plain_name.clone(), decoded, protected.as_deref());
+            let inflight_done = preview_inflight.clone();
+            task_owner.run(|| {
+                let job = blocking(move || fetch_preview_image(cache_bg.as_ref(), proxy, &key));
+                spawn(async move {
+                    // Always record completion (even on failure) so the slot is freed and the queue advances.
+                    let decoded = job.await.ok().flatten().map(Arc::new);
+                    inflight_done.borrow_mut().remove(&plain_name);
+                    previews.update(|m| {
+                        m.insert(plain_name.clone(), decoded, protected.as_deref());
+                    });
                 });
             });
         }
@@ -1154,108 +1164,113 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
         );
         let proxy = crate::store_settings::job_proxy();
         let dir = effects_folder();
-        let job = blocking(move || -> Result<(ImageEffectPreset, Option<PathBuf>), String> {
-            let bytes = download_package_bytes(proxy, &file_name).map_err(|e| e.to_string())?;
-            let mut single = Vec::new();
-            let (_outcome, pkg_dir) = import_sxie_bytes_with_catalog(
-                &bytes,
-                &name,
-                Some(&file_name),
-                &mut single,
-                &dir,
-                DuplicatePolicy::AddUnique,
-            )?;
-            let preset = single.into_iter().next().ok_or_else(|| "Empty preset.".to_owned())?;
-            Ok((preset, pkg_dir))
-        });
-        spawn(async move {
-            match job.await {
-                Ok(Ok((mut preset, pkg_dir))) => {
-                    let mut outcome_res: Option<ImportOutcome> = None;
-                    let mut synced_names: Option<Vec<String>> = None;
-                    let mut discard_pkg_dir = false;
-                    crate::store_settings::update_app_config(|cfg| {
-                        let mut img = cfg.default_task_settings.image();
-                        let mut presets = std::mem::take(&mut img.image_effect_presets);
-                        if presets.is_empty() {
-                            presets = sharex_core::image_effects::default_presets();
+        // Run under `task_owner` so setting `busy_loading_effect` (which redraws `dynamic`) never cancels the load.
+        task_owner.run(|| {
+            let job = blocking(move || -> Result<(ImageEffectPreset, Option<PathBuf>), String> {
+                let bytes = download_package_bytes(proxy, &file_name).map_err(|e| e.to_string())?;
+                let mut single = Vec::new();
+                let (_outcome, pkg_dir) = import_sxie_bytes_with_catalog(
+                    &bytes,
+                    &name,
+                    Some(&file_name),
+                    &mut single,
+                    &dir,
+                    DuplicatePolicy::AddUnique,
+                )?;
+                let preset = single.into_iter().next().ok_or_else(|| "Empty preset.".to_owned())?;
+                Ok((preset, pkg_dir))
+            });
+            spawn(async move {
+                match job.await {
+                    Ok(Ok((mut preset, pkg_dir))) => {
+                        let mut outcome_res: Option<ImportOutcome> = None;
+                        let mut synced_names: Option<Vec<String>> = None;
+                        let mut discard_pkg_dir = false;
+                        crate::store_settings::update_app_config(|cfg| {
+                            let mut img = cfg.default_task_settings.image();
+                            let mut presets = std::mem::take(&mut img.image_effect_presets);
+                            if presets.is_empty() {
+                                presets = sharex_core::image_effects::default_presets();
+                            }
+                            if let Some(idx) =
+                                find_preset_by_catalog_file(&presets, &file_name_for_cfg)
+                            {
+                                discard_pkg_dir = true;
+                                let existing = presets[idx].name.clone();
+                                synced_names = Some(presets.iter().map(|p| p.name.clone()).collect());
+                                img.image_effect_presets = presets;
+                                img.selected_image_effect_preset = idx as i32;
+                                cfg.default_task_settings.image_settings = Some(img);
+                                outcome_res = Some(ImportOutcome::AlreadyLoaded {
+                                    index: idx,
+                                    name: existing,
+                                });
+                            } else {
+                                let final_name = unique_preset_name(&presets, &preset.name);
+                                preset.name = final_name.clone();
+                                let idx = presets.len();
+                                presets.push(preset);
+                                synced_names = Some(presets.iter().map(|p| p.name.clone()).collect());
+                                img.image_effect_presets = presets;
+                                img.selected_image_effect_preset = idx as i32;
+                                cfg.default_task_settings.image_settings = Some(img);
+                                outcome_res = Some(ImportOutcome::Added {
+                                    index: idx,
+                                    name: final_name,
+                                });
+                            }
+                        });
+                        if discard_pkg_dir
+                            && let Some(dir) = pkg_dir
+                        {
+                            let _ = std::fs::remove_dir_all(dir);
                         }
-                        if let Some(idx) = find_preset_by_catalog_file(&presets, &file_name_for_cfg) {
-                            discard_pkg_dir = true;
-                            let existing = presets[idx].name.clone();
-                            synced_names = Some(presets.iter().map(|p| p.name.clone()).collect());
-                            img.image_effect_presets = presets;
-                            img.selected_image_effect_preset = idx as i32;
-                            cfg.default_task_settings.image_settings = Some(img);
-                            outcome_res = Some(ImportOutcome::AlreadyLoaded {
-                                index: idx,
-                                name: existing,
-                            });
-                        } else {
-                            let final_name = unique_preset_name(&presets, &preset.name);
-                            preset.name = final_name.clone();
-                            let idx = presets.len();
-                            presets.push(preset);
-                            synced_names = Some(presets.iter().map(|p| p.name.clone()).collect());
-                            img.image_effect_presets = presets;
-                            img.selected_image_effect_preset = idx as i32;
-                            cfg.default_task_settings.image_settings = Some(img);
-                            outcome_res = Some(ImportOutcome::Added {
-                                index: idx,
-                                name: final_name,
-                            });
+                        if let Some(names) = synced_names {
+                            store.image_effect_presets.set(names);
                         }
-                    });
-                    if discard_pkg_dir
-                        && let Some(dir) = pkg_dir
-                    {
-                        let _ = std::fs::remove_dir_all(dir);
+                        match outcome_res {
+                            Some(ImportOutcome::Added { name: imported_name, index }) => {
+                                store.selected_image_effect_preset.set(index as i32);
+                                tools.image_effects_presets_rev.update(|n| *n += 1);
+                                tools.image_effects_open.set(true);
+                                loaded_names.set(loaded_catalog_files());
+                                action_status.set(
+                                    tr(s::ImageEffectsBrowserWindow_Loaded_status)
+                                        .replace("{0}", &imported_name),
+                                );
+                            }
+                            Some(ImportOutcome::AlreadyLoaded { name: existing_name, index }) => {
+                                store.selected_image_effect_preset.set(index as i32);
+                                tools.image_effects_presets_rev.update(|n| *n += 1);
+                                tools.image_effects_open.set(true);
+                                loaded_names.set(loaded_catalog_files());
+                                action_status.set(
+                                    tr(s::ImageEffectsBrowserWindow_Selected_status)
+                                        .replace("{0}", &existing_name),
+                                );
+                            }
+                            None => {
+                                action_status.set(
+                                    tr(s::ImageEffectsBrowserWindow_Download_failed)
+                                        .replace("{0}", "Config update did not run."),
+                                );
+                            }
+                        }
                     }
-                    if let Some(names) = synced_names {
-                        store.image_effect_presets.set(names);
+                    Ok(Err(err)) => {
+                        action_status.set(
+                            tr(s::ImageEffectsBrowserWindow_Download_failed).replace("{0}", &err),
+                        );
                     }
-                    match outcome_res {
-                        Some(ImportOutcome::Added { name: imported_name, index }) => {
-                            store.selected_image_effect_preset.set(index as i32);
-                            tools.image_effects_presets_rev.update(|n| *n += 1);
-                            tools.image_effects_open.set(true);
-                            loaded_names.set(loaded_catalog_files());
-                            action_status.set(
-                                tr(s::ImageEffectsBrowserWindow_Loaded_status)
-                                    .replace("{0}", &imported_name),
-                            );
-                        }
-                        Some(ImportOutcome::AlreadyLoaded { name: existing_name, index }) => {
-                            store.selected_image_effect_preset.set(index as i32);
-                            tools.image_effects_presets_rev.update(|n| *n += 1);
-                            tools.image_effects_open.set(true);
-                            loaded_names.set(loaded_catalog_files());
-                            action_status.set(
-                                tr(s::ImageEffectsBrowserWindow_Selected_status)
-                                    .replace("{0}", &existing_name),
-                            );
-                        }
-                        None => {
-                            action_status.set(
-                                tr(s::ImageEffectsBrowserWindow_Download_failed)
-                                    .replace("{0}", "Config update did not run."),
-                            );
-                        }
+                    Err(err) => {
+                        action_status.set(
+                            tr(s::ImageEffectsBrowserWindow_Download_failed)
+                                .replace("{0}", &err.to_string()),
+                        );
                     }
                 }
-                Ok(Err(err)) => {
-                    action_status.set(
-                        tr(s::ImageEffectsBrowserWindow_Download_failed).replace("{0}", &err),
-                    );
-                }
-                Err(err) => {
-                    action_status.set(
-                        tr(s::ImageEffectsBrowserWindow_Download_failed)
-                            .replace("{0}", &err.to_string()),
-                    );
-                }
-            }
-            busy_loading_effect.set(None);
+                busy_loading_effect.set(None);
+            });
         });
     };
 
@@ -1633,18 +1648,19 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                 let left_col = view()
                     .flex_1()
                     .min_w(px(280.0))
-                    .min_h(px(220.0))
+                    .min_h(px(0.0))
+                    .h_full()
                     .gap_2()
-                    .child(scroll().flex_1().child(grid))
+                    .child(scroll().flex_1().min_h(px(0.0)).child(grid))
                     .child(pager);
 
                 view()
                     .flex_1()
+                    .min_h(px(0.0))
                     .flex_row()
-                    .flex_wrap()
                     .gap_3()
                     .child(left_col)
-                    .child(preview_pane)
+                    .child(view().w(px(332.0)).flex_shrink_0().child(preview_pane))
                     .into_element()
             });
 

@@ -794,55 +794,61 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
                     ActionVariant::Secondary,
                     || true,
                     move || {
-                        let picked = crate::file_dialog_compat::pick_paths(
-                            crate::file_dialog_compat::OpenDialog::files()
-                                .filter(FileFilter::new(
-                                    tr(s::ImageEffectPackagerWindow_File_type),
-                                    ["sxie"],
-                                ))
-                                .title(tr(s::ImageEffectsWindow_Import_package).to_owned()),
-                        );
-                        spawn(async move {
-                            if let Ok(Some(paths)) = picked.await
-                                && let Some(path) = paths.into_iter().next()
-                            {
-                                let eff_dir = crate::image_effects_browser::effects_folder();
-                                let mut outcome = Err("Import did not run.".to_owned());
-                                state.update(|m| {
-                                    outcome = crate::image_effects_browser::import_sxie_file(
-                                        &path,
-                                        &mut m.presets,
-                                        &eff_dir,
-                                        crate::image_effects_browser::DuplicatePolicy::AddUnique,
-                                    );
-                                    if let Ok(
-                                        crate::image_effects_browser::ImportOutcome::Added { index, .. }
-                                        | crate::image_effects_browser::ImportOutcome::AlreadyLoaded { index, .. },
-                                    ) = &outcome
-                                    {
-                                        m.select_preset(*index);
-                                    }
-                                });
-                                match outcome {
-                                    Ok(crate::image_effects_browser::ImportOutcome::Added { name, .. })
-                                    | Ok(crate::image_effects_browser::ImportOutcome::AlreadyLoaded { name, .. }) => {
-                                        open_gradient_prop.set(None);
-                                        validation_error.set(String::new());
-                                        persist_presets();
-                                        refresh_preview();
-                                        status.set(
-                                            tr(s::ImageEffectsWindow_Imported_preset)
-                                                .replace("{0}", &name),
+                        let task_owner = store
+                            .app_owner
+                            .filter(nsh_core::element::Owner::is_live)
+                            .unwrap_or_else(nsh_core::element::Owner::current);
+                        task_owner.run(|| {
+                            let picked = crate::file_dialog_compat::pick_paths(
+                                crate::file_dialog_compat::OpenDialog::files()
+                                    .filter(FileFilter::new(
+                                        tr(s::ImageEffectPackagerWindow_File_type),
+                                        ["sxie"],
+                                    ))
+                                    .title(tr(s::ImageEffectsWindow_Import_package).to_owned()),
+                            );
+                            spawn(async move {
+                                if let Ok(Some(paths)) = picked.await
+                                    && let Some(path) = paths.into_iter().next()
+                                {
+                                    let eff_dir = crate::image_effects_browser::effects_folder();
+                                    let mut outcome = Err("Import did not run.".to_owned());
+                                    state.update(|m| {
+                                        outcome = crate::image_effects_browser::import_sxie_file(
+                                            &path,
+                                            &mut m.presets,
+                                            &eff_dir,
+                                            crate::image_effects_browser::DuplicatePolicy::AddUnique,
                                         );
-                                    }
-                                    Err(err) => {
-                                        status.set(
-                                            tr(s::ImageEffectsWindow_Import_failed)
-                                                .replace("{0}", &err),
-                                        );
+                                        if let Ok(
+                                            crate::image_effects_browser::ImportOutcome::Added { index, .. }
+                                            | crate::image_effects_browser::ImportOutcome::AlreadyLoaded { index, .. },
+                                        ) = &outcome
+                                        {
+                                            m.select_preset(*index);
+                                        }
+                                    });
+                                    match outcome {
+                                        Ok(crate::image_effects_browser::ImportOutcome::Added { name, .. })
+                                        | Ok(crate::image_effects_browser::ImportOutcome::AlreadyLoaded { name, .. }) => {
+                                            open_gradient_prop.set(None);
+                                            validation_error.set(String::new());
+                                            persist_presets();
+                                            refresh_preview();
+                                            status.set(
+                                                tr(s::ImageEffectsWindow_Imported_preset)
+                                                    .replace("{0}", &name),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            status.set(
+                                                tr(s::ImageEffectsWindow_Import_failed)
+                                                    .replace("{0}", &err),
+                                            );
+                                        }
                                     }
                                 }
-                            }
+                            });
                         });
                     },
                 ))

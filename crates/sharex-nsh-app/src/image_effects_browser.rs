@@ -6,7 +6,7 @@
 //! (1 MB list, 5 MB preview, 25 MB package), timeouts, app proxy settings, and ETag disk caching
 //! so the browser works offline with previously cached data.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,8 +47,11 @@ pub(crate) const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) const MAX_PACKAGE_BYTES: usize = 25 * 1024 * 1024;
 pub(crate) const MAX_PREVIEW_DIM: u32 = 4096;
 pub(crate) const MAX_PREVIEW_DECODED_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const PREVIEW_THUMB_MAX_W: u32 = 600;
-pub(crate) const PREVIEW_THUMB_MAX_H: u32 = 480;
+pub(crate) const PREVIEW_THUMB_MAX_W: u32 = 480;
+pub(crate) const PREVIEW_THUMB_MAX_H: u32 = 320;
+pub(crate) const PAGE_SIZE: usize = 24;
+pub(crate) const MAX_CACHED_PREVIEWS: usize = 48;
+pub(crate) const MAX_PREVIEW_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const PACKAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -241,6 +244,9 @@ fn import_sxie_file_inner(
         .commit_into(effects_folder, pkg_slug)
         .map_err(|e| e.to_string())?;
     sharex_image_effects::package::sanitize_imported_in_package(&mut preset, pkg_dir.as_deref());
+
+    // Never trust a CatalogFile embedded inside an imported .sxie; only the browser sets it.
+    preset.other.retain(|(k, _)| k != CATALOG_ID_KEY);
 
     let final_name = if policy == DuplicatePolicy::AddUnique {
         unique_preset_name(presets, &base_name)
@@ -951,6 +957,67 @@ fn loaded_catalog_files() -> HashSet<String> {
         .collect()
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct PreviewCache {
+    entries: HashMap<String, Option<Arc<RgbaImage>>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl PreviewCache {
+    fn image_bytes(img: &Option<Arc<RgbaImage>>) -> usize {
+        img.as_ref().map_or(0, |a| a.len())
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Option<Arc<RgbaImage>>> {
+        self.entries.get(key)
+    }
+
+    pub(crate) fn clear_failed(&mut self) {
+        self.entries.retain(|_, v| v.is_some());
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: String,
+        img: Option<Arc<RgbaImage>>,
+        protected: Option<&str>,
+    ) {
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&prev));
+            self.order.retain(|k| k != &key);
+        }
+        let added_bytes = Self::image_bytes(&img);
+        self.entries.insert(key.clone(), img);
+        self.order.push_back(key);
+        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
+        self.evict(protected);
+    }
+
+    fn evict(&mut self, protected: Option<&str>) {
+        let mut attempts = self.order.len();
+        while attempts > 0
+            && (self.entries.len() > MAX_CACHED_PREVIEWS
+                || self.total_bytes > MAX_PREVIEW_MEMORY_BYTES)
+        {
+            attempts -= 1;
+            let Some(oldest) = self.order.pop_front() else { break };
+            if protected == Some(oldest.as_str()) {
+                self.order.push_back(oldest);
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&removed));
+            }
+        }
+    }
+}
+
 fn format_error_for_user(err: &FetchError) -> String {
     match err {
         FetchError::UnsupportedVersion(v) => {
@@ -973,10 +1040,11 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
     let search_query = signal(String::new());
     let selected_cat = signal(Option::<String>::None);
     let selected_name = signal(Option::<String>::None);
+    let current_page = signal(0usize);
     let loaded_names = signal(HashSet::<String>::new());
     let busy_loading_effect = signal(Option::<String>::None);
     let action_status = signal(String::new());
-    let previews = signal(std::collections::HashMap::<String, Option<Arc<RgbaImage>>>::new());
+    let previews = signal_with(PreviewCache::default(), SignalEquals::Never);
     let preview_inflight = signal(HashSet::<String>::new());
     let fetch_started = signal(false);
 
@@ -991,7 +1059,7 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
             loading.set(true);
             error_msg.set(None);
             offline.set(false);
-            previews.update(|m| m.retain(|_, v| v.is_some()));
+            previews.update(PreviewCache::clear_failed);
             loaded_names.set(loaded_catalog_files());
             let cache_bg = cache.clone();
             let proxy = crate::store_settings::job_proxy();
@@ -1023,8 +1091,8 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
 
     let request_preview = {
         let cache = cache.clone();
-        move |plain_name: String| {
-            let already_done = previews.with_untracked(|m| m.contains_key(&plain_name));
+        move |plain_name: String, protected: Option<String>| {
+            let already_done = previews.with_untracked(|m| m.contains(&plain_name));
             let already_busy = preview_inflight.with_untracked(|s| {
                 s.contains(&plain_name) || s.len() >= 4
             });
@@ -1045,7 +1113,7 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                     s.remove(&plain_name);
                 });
                 previews.update(|m| {
-                    m.insert(plain_name.clone(), decoded);
+                    m.insert(plain_name.clone(), decoded, protected.as_deref());
                 });
             });
         }
@@ -1201,7 +1269,15 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
         tools.image_effects_browser_open,
         || {},
         move || {
-            let _ = tools.image_effects_presets_rev.get();
+            effect(move || {
+                let _ = tools.image_effects_presets_rev.get();
+                loaded_names.set(loaded_catalog_files());
+            });
+            effect(move || {
+                let _ = search_query.get();
+                let _ = selected_cat.get();
+                current_page.set(0);
+            });
             if !fetch_started.get_untracked() {
                 fetch_started.set(true);
                 start_fetch_catalog();
@@ -1209,37 +1285,31 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                 loaded_names.set(loaded_catalog_files());
             }
 
-            let cur_catalog = catalog.get();
-            let is_loading = loading.get();
-            let is_offline = offline.get();
-            let cur_error = error_msg.get();
-            let query = search_query.get().trim().to_lowercase();
-            let cat_filter = selected_cat.get();
-            let sel_name = selected_name.get();
-            let loaded = loaded_names.get();
-            let busy = busy_loading_effect.get();
-            let prev_map = previews.get();
-
-            // Category chips
-            let mut cat_row = view().flex_row().flex_wrap().gap_1().child(choice_chip(
-                t,
-                tr(s::ImageEffectsBrowserWindow_All_categories),
-                move || selected_cat.with(|c| c.is_none()),
-                move || selected_cat.set(None),
-            ));
-            if let Some(ref cat_data) = cur_catalog {
-                for c in &cat_data.categories {
-                    let cid = c.id.clone();
-                    let is_cat_sel = cat_filter.as_deref() == Some(cid.as_str());
-                    let title = c.title.clone();
-                    cat_row = cat_row.child(choice_chip(
-                        t,
-                        title,
-                        move || is_cat_sel,
-                        move || selected_cat.set(Some(cid.clone())),
-                    ));
+            // Keep the search input outside `dynamic(...)` so typing never loses focus.
+            let cat_row = dynamic(move || {
+                let cur_catalog = catalog.get();
+                let cat_filter = selected_cat.get();
+                let mut row = view().flex_row().flex_wrap().gap_1().child(choice_chip(
+                    t,
+                    tr(s::ImageEffectsBrowserWindow_All_categories),
+                    move || selected_cat.with(|c| c.is_none()),
+                    move || selected_cat.set(None),
+                ));
+                if let Some(ref cat_data) = cur_catalog {
+                    for c in &cat_data.categories {
+                        let cid = c.id.clone();
+                        let is_cat_sel = cat_filter.as_deref() == Some(cid.as_str());
+                        let title = c.title.clone();
+                        row = row.child(choice_chip(
+                            t,
+                            title,
+                            move || is_cat_sel,
+                            move || selected_cat.set(Some(cid.clone())),
+                        ));
+                    }
                 }
-            }
+                row
+            });
 
             let top_bar = view()
                 .gap_2()
@@ -1258,7 +1328,7 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                             ),
                         )
                         .child(when(
-                            move || is_offline,
+                            move || offline.get(),
                             move || {
                                 status_badge(t, tr(s::ImageEffectsBrowserWindow_Offline_cached))
                             },
@@ -1267,7 +1337,7 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                             t,
                             i::REFRESH,
                             tr(s::ImageEffectsBrowserWindow_Refresh),
-                            move || !is_loading,
+                            move || !loading.get(),
                             {
                                 let f = start_fetch_catalog.clone();
                                 move || f()
@@ -1276,60 +1346,98 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                 )
                 .child(cat_row);
 
-            let filtered: Vec<CatalogEffect> = cur_catalog
-                .as_ref()
-                .map(|c| {
-                    c.effects
-                        .iter()
-                        .filter(|e| e.matches(&query, cat_filter.as_deref()))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+            let request_preview_dyn = request_preview.clone();
+            let start_fetch_retry = start_fetch_catalog.clone();
+            let content_area = dynamic(move || {
+                let cur_catalog = catalog.get();
+                let is_loading = loading.get();
+                let cur_error = error_msg.get();
+                let query = search_query.get().trim().to_lowercase();
+                let cat_filter = selected_cat.get();
+                let sel_name = selected_name.get();
+                let loaded = loaded_names.get();
+                let busy = busy_loading_effect.get();
+                let prev_map = previews.get();
+                let requested_page = current_page.get();
 
-            let selected_effect = sel_name
-                .as_deref()
-                .and_then(|n| filtered.iter().find(|e| e.name == n))
-                .or_else(|| filtered.first())
-                .cloned();
+                let filtered: Vec<CatalogEffect> = cur_catalog
+                    .as_ref()
+                    .map(|c| {
+                        c.effects
+                            .iter()
+                            .filter(|e| e.matches(&query, cat_filter.as_deref()))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
-            let content_area: AnyElement = if is_loading && cur_catalog.is_none() {
-                card(t)
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(body_text(t, tr(s::ImageEffectsBrowserWindow_Loading)))
-                    .into_element()
-            } else if let Some(ref err_text) = cur_error
-                && cur_catalog.is_none()
-            {
-                let err_owned = err_text.clone();
-                let retry = start_fetch_catalog.clone();
-                card(t)
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(body_text(t, err_owned))
-                    .child(tool_btn(
-                        t,
-                        Some(i::REFRESH),
-                        tr(s::ImageEffectsBrowserWindow_Retry),
-                        ActionVariant::Primary,
-                        || true,
-                        move || retry(),
-                    ))
-                    .into_element()
-            } else if filtered.is_empty() {
-                card(t)
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(body_text(t, tr(s::ImageEffectsBrowserWindow_No_results)))
-                    .into_element()
-            } else {
+                let total_pages = filtered.len().div_ceil(PAGE_SIZE).max(1);
+                let page_idx = requested_page.min(total_pages - 1);
+                let start = page_idx * PAGE_SIZE;
+                let end = (start + PAGE_SIZE).min(filtered.len());
+                let page_items = if start < filtered.len() {
+                    &filtered[start..end]
+                } else {
+                    &[]
+                };
+
+                let selected_effect = sel_name
+                    .as_deref()
+                    .and_then(|n| filtered.iter().find(|e| e.name == n))
+                    .or_else(|| page_items.first())
+                    .or_else(|| filtered.first())
+                    .cloned();
+                let protected_preview = selected_effect
+                    .as_ref()
+                    .and_then(|e| e.preview_name.clone());
+
+                if is_loading && cur_catalog.is_none() {
+                    return card(t)
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(body_text(t, tr(s::ImageEffectsBrowserWindow_Loading)))
+                        .into_element();
+                }
+                if let Some(ref err_text) = cur_error
+                    && cur_catalog.is_none()
+                {
+                    let err_owned = err_text.clone();
+                    let retry = start_fetch_retry.clone();
+                    return card(t)
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(body_text(t, err_owned))
+                        .child(tool_btn(
+                            t,
+                            Some(i::REFRESH),
+                            tr(s::ImageEffectsBrowserWindow_Retry),
+                            ActionVariant::Primary,
+                            || true,
+                            move || retry(),
+                        ))
+                        .into_element();
+                }
+                if filtered.is_empty() {
+                    return card(t)
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(body_text(t, tr(s::ImageEffectsBrowserWindow_No_results)))
+                        .into_element();
+                }
+
+                // Queue only previews for the active page plus the selected effect (bounded memory).
+                if let Some(ref pn) = protected_preview
+                    && !prev_map.contains(pn)
+                {
+                    request_preview_dyn(pn.clone(), protected_preview.clone());
+                }
+
                 let mut grid = view().flex_row().flex_wrap().gap_2();
-                for eff in filtered.iter() {
+                for eff in page_items.iter() {
                     let eff_name = eff.name.clone();
                     let eff_title = eff.title.clone();
                     let eff_author = eff
@@ -1341,15 +1449,12 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                         .as_ref()
                         .is_some_and(|s_eff| s_eff.name == eff.name);
                     let is_loaded = loaded.contains(&eff.file_name.to_ascii_lowercase());
-                    let preview_entry = eff
-                        .preview_name
-                        .as_ref()
-                        .and_then(|pn| prev_map.get(pn));
+                    let preview_entry = eff.preview_name.as_ref().and_then(|pn| prev_map.get(pn));
                     let preview_arc = preview_entry.and_then(|opt| opt.clone());
                     if preview_entry.is_none()
                         && let Some(ref pn) = eff.preview_name
                     {
-                        request_preview(pn.clone());
+                        request_preview_dyn(pn.clone(), protected_preview.clone());
                     }
 
                     let a11y = if let Some(ref a) = eff.author {
@@ -1498,15 +1603,50 @@ pub(crate) fn image_effects_browser_window(store: AppStore) -> impl IntoElement 
                         .into_element()
                 };
 
+                let pager = when(
+                    move || total_pages > 1,
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .pt_2()
+                            .child(tool_icon_btn(
+                                t,
+                                i::CHEVRON_LEFT,
+                                tr(s::ImageEffectsBrowserWindow_Previous_page),
+                                move || page_idx > 0,
+                                move || current_page.set(page_idx.saturating_sub(1)),
+                            ))
+                            .child(caption(t, format!("{} / {}", page_idx + 1, total_pages)))
+                            .child(tool_icon_btn(
+                                t,
+                                i::CHEVRON_RIGHT,
+                                tr(s::ImageEffectsBrowserWindow_Next_page),
+                                move || page_idx + 1 < total_pages,
+                                move || current_page.set((page_idx + 1).min(total_pages - 1)),
+                            ))
+                    },
+                );
+
+                let left_col = view()
+                    .flex_1()
+                    .min_w(px(280.0))
+                    .min_h(px(220.0))
+                    .gap_2()
+                    .child(scroll().flex_1().child(grid))
+                    .child(pager);
+
                 view()
                     .flex_1()
                     .flex_row()
                     .flex_wrap()
                     .gap_3()
-                    .child(scroll().flex_1().min_w(px(280.0)).min_h(px(220.0)).child(grid))
+                    .child(left_col)
                     .child(preview_pane)
                     .into_element()
-            };
+            });
 
             let bottom = view()
                 .flex_row()
@@ -1802,5 +1942,53 @@ mod tests {
         assert!(leftover.is_empty(), "expected clean effects folder, got {leftover:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_import_strips_embedded_catalog_identity() {
+        let dir = temp_dir("strip-cat-id");
+        let effects_dir = dir.join("ImageEffects");
+        let sxie_path = dir.join("Spoofed.sxie");
+        sharex_image_effects::package::package(
+            &sxie_path,
+            r#"{"Name":"Spoofed","Effects":[],"CatalogFile":"RegionCapture.sxie"}"#,
+            None,
+        )
+        .unwrap();
+        let mut presets = Vec::new();
+        import_sxie_file(&sxie_path, &mut presets, &effects_dir, DuplicatePolicy::AddUnique).unwrap();
+        assert!(find_preset_by_catalog_file(&presets, "RegionCapture.sxie").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cache_enforces_count_and_byte_budget_and_keeps_selected() {
+        let mut cache = PreviewCache::default();
+        let protected = "keep.png";
+        cache.insert(
+            protected.to_owned(),
+            Some(Arc::new(image::RgbaImage::new(16, 16))),
+            Some(protected),
+        );
+        for i in 0..(MAX_CACHED_PREVIEWS + 10) {
+            cache.insert(
+                format!("p{i}.png"),
+                Some(Arc::new(image::RgbaImage::new(16, 16))),
+                Some(protected),
+            );
+        }
+        assert!(cache.entries.len() <= MAX_CACHED_PREVIEWS);
+        assert!(cache.contains(protected));
+
+        // Byte budget: 500x500 RGBA = 1 MiB each; inserting 40 exceeds 32 MiB.
+        let mut byte_cache = PreviewCache::default();
+        for i in 0..40 {
+            byte_cache.insert(
+                format!("big{i}.png"),
+                Some(Arc::new(image::RgbaImage::new(500, 500))),
+                None,
+            );
+        }
+        assert!(byte_cache.total_bytes <= MAX_PREVIEW_MEMORY_BYTES);
     }
 }

@@ -38,6 +38,7 @@ pub fn main() -> u8 {
                     settings: move app_settings,
                 }
                 provide {
+                    std.tasks.PoolTasks,
                     ui.WindowHost, ui.ScreenHost, ui.InputHost, ui.NotifyHost,
                     ui.GlobalShortcutsHost, ui.TrayHost, ui.RaiseHost,
                     ui.desktop.DesktopSys, ui.desktop.Host.Live,

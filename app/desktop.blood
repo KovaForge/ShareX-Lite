@@ -136,7 +136,7 @@ priv fn open_tray() -> Option<ui.Tray> needs { ui.TrayHost } {
 
 priv fn sync_tray(mut desk: Desktop) needs { ui.TrayHost, std.sys.Stdio } {
     let .Some(icon) = desk.tray_icon else { return }
-    let state: tray.State = if desk.app.recording.is_some() { .Recording }
+    let state: tray.State = if desk.app.recording.is_some() || desk.app.stopping_recording { .Recording }
         else if desk.app.pick.is_some() || desk.job.is_some() { .Capturing }
         else { .Idle }
     if desk.tray_state is .Some(last) && last == state { return }
@@ -220,10 +220,18 @@ priv fn draw_desktop(mut desk: Desktop, mut live: ui.app.WindowSlot<DeskWindow, 
             let .Some(covers) = std.mem.take(mut desk.covers) else { return }
             defer { desk.covers = .Some(move covers) }
             let at = index.to_u64()
-            let shot = covers.shot[at]
             if covers.image[at].is_none() {
-                covers.image[at] = live.sh.replace_image(ui.ImageId.none(), shot.rgba, shot.pixel_w.to_u64(), shot.pixel_h.to_u64())
+                covers.image[at] = live.sh.replace_image(
+                    ui.ImageId.none(),
+                    covers.shot[at].rgba,
+                    covers.shot[at].pixel_w.to_u64(),
+                    covers.shot[at].pixel_h.to_u64(),
+                )
+                // Release duplicate full-screen CPU pixels right after GPU upload.
+                covers.shot[at].rgba.clear()
+                covers.shot[at].rgba = []
             }
+            let shot = covers.shot[at]
             let image = covers.image[at]
             overlay.sync_cover(mut covers.selection, index, mut live.sh)
             live.session.scene.draft.scope("capture", |move value: overlay.CoverMsg| -> DeskMsg {
@@ -256,14 +264,20 @@ priv fn confirm_area(mut desk: Desktop, task: CaptureTask, bounds: region_select
 priv fn apply_job(mut desk: Desktop)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, ui.ScreenHost, ui.InputHost, ui.desktop.Host, ui.NotifyHost } {
     let .Some(job) = move std.mem.take(mut desk.job) else { return }
-    // Give the compositor time to remove the cover surfaces before reading.
-    std.sys.Clock.sleep(std.time.millis(180))
     match move job {
         .Save { rgba, output } => save_screen(mut desk.app, rgba, .Region, output)
-        .Record { area, format } => begin_recording(mut desk.app, area, format)
-        .Scroll { area } => match scroll_region(area) {
-            .Ok(image) => save_screen(mut desk.app, image, .Scrolling, .Accept)
-            .Err(message) => ui_shell.set_status(mut desk.app.shell, message)
+        .Record { area, format } => {
+            // Give the compositor time to remove the cover surfaces before reading.
+            std.sys.Clock.sleep(std.time.millis(180))
+            begin_recording(mut desk.app, area, format)
+        }
+        .Scroll { area } => {
+            // Give the compositor time to remove the cover surfaces before reading.
+            std.sys.Clock.sleep(std.time.millis(180))
+            match scroll_region(area) {
+                .Ok(image) => save_screen(mut desk.app, image, .Scrolling, .Accept)
+                .Err(message) => ui_shell.set_status(mut desk.app.shell, message)
+            }
         }
     }
 }
@@ -301,7 +315,24 @@ priv fn update_recording_clock(mut app: AppState) -> bool
 }
 
 priv fn poll_desktop(mut desk: Desktop, mut runner: ui.app.Runner<DeskWindow, DeskMsg>)
-    needs { ui.TrayHost, ui.GlobalShortcutsHost, ui.WindowHost, ui.RaiseHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    needs { ui.TrayHost, ui.GlobalShortcutsHost, ui.WindowHost, ui.RaiseHost, ui.NotifyHost, ui.desktop.Host, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let bg_poll = poll_background_jobs(mut desk.app)
+    if bg_poll.changed {
+        runner.invalidate(.Main)
+        for i in 0..bg_poll.notifications.len() {
+            let body = bg_poll.notifications[i].clone()
+            if std.os.target() is .Linux {
+                let _ = ui.notify_desktop("ShareX-Lite", "ShareX-Lite", body)
+            } else {
+                let notice: Result<(), ui.desktop.Error> = try ui.desktop.notify(ui.desktop.Notification {
+                    title: "ShareX-Lite", body
+                })
+                if notice.is_err() {
+                    std.sys.Stdio.eprintln("ShareX-Lite: desktop notification unavailable")
+                }
+            }
+        }
+    }
     if update_recording_clock(mut desk.app) { runner.invalidate(.Main) }
     if desk.portal is .Some(portal) && portal.poll() is .Some(id) && shortcut_msg(id) is .Some(msg) {
         shell_message(mut desk, move msg)
@@ -341,113 +372,149 @@ priv fn shutdown_desktop(move desk: Desktop) needs { std.sys.Fs, std.sys.Process
 }
 
 pub fn run_desktop(move app: AppState) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
         ui.WindowHost, ui.ScreenHost, ui.InputHost, ui.NotifyHost, ui.GlobalShortcutsHost, ui.TrayHost, ui.RaiseHost, ui.desktop.Host } {
-    let desk = Desktop { app: move app, tray_icon: open_tray() }
-    if desk.tray_icon.is_none() { std.sys.Stdio.eprintln("ShareX-Lite: system tray unavailable") }
-    defer shutdown_desktop(move desk)
-    let runner = ui.app.Runner.open<DeskWindow, DeskMsg>()
-    defer {
-        close_covers(mut desk, mut runner)
-        runner.close()
-    }
-    runner.set_idle_wait_ms(100)
-    while !runner.should_exit() {
-        if runner.is_open(.Main) { poll_desktop(mut desk, mut runner) }
-        if runner.should_exit() { break }
-        let clean = false
-        defer { if !clean { runner.abort_turn() } }
-        runner.sh.clear()
-        declare_windows(desk, mut runner.sh)
-        runner.reconcile_windows()
-        if !runner.is_open(.Main) {
-            std.sys.Stdio.eprintln("ShareX-Lite: could not open desktop window")
-            return 2
-        }
-        if desk.app.pick.is_some() && desk.covers.is_none() {
-            std.sys.Clock.sleep(std.time.millis(120))
-            open_covers(mut desk)
-            clean = true
-            continue
-        }
-        if desk.job.is_some() {
-            apply_job(mut desk)
-            runner.invalidate(.Main)
-            clean = true
-            continue
-        }
-        let cover_failed = false
-        if desk.covers is .Some(covers) {
-            for i in 0..covers.shot.len() {
-                if !runner.is_open(.Cover { index: i.to_u32() }) { cover_failed = true }
+    scope {
+            let upload_req = std.sync.Channel.unbounded<UploadJob>()
+            let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+            let stop_req = std.sync.Channel.unbounded<StopRecordingJob>()
+            let stop_res = std.sync.Channel.unbounded<StopRecordingCompletion>()
+            let upload_tx = upload_req.sink()
+            let upload_done_tx = upload_res.sink()
+            let stop_tx = stop_req.sink()
+            let stop_done_tx = stop_res.sink()
+            defer {
+                std.sync.Sink.release(move upload_done_tx)
+                std.sync.Sink.release(move stop_done_tx)
+                std.sync.Channel.release(move upload_req)
+                std.sync.Channel.close_drain(move stop_req) { move job =>
+                    let _ = recording.cancel(move job.session)
+                }
             }
-        }
-        if cover_failed {
-            close_covers(mut desk, mut runner)
-            ui_shell.set_status(mut desk.app.shell, "Could not open a fullscreen cover on every display")
-            clean = true
-            continue
-        }
-        sync_hotkeys(mut desk, mut runner)
-        sync_tray(mut desk)
-        let pump = runner.begin_pre_shell()
-        loop {
-            match move pump {
-                .Done => {
-                    if runner.is_post_route() { break }
-                    if runner.should_exit() || runner.check_quit_after_step() {
-                        clean = true
-                        return 0
-                    }
-                    if runner.take_shell_dirty() {
-                        runner.wake_now()
-                        break
-                    }
-                    if runner.take_shell_then_step() {
-                        pump = runner.begin_step()
-                        if !(pump is .Done) { continue }
-                    }
-                    runner.reconcile_wakes()
-                    runner.begin_post_route()
-                    pump = runner.poll_and_begin_route()
-                }
-                .Draw { slot } => {
-                    if move runner.take_slot(slot) is .Some(live) {
-                        draw_desktop(mut desk, mut live)
-                        runner.restore_slot(slot, move live)
-                    }
-                    pump = runner.after_draw()
-                }
-                .On { slot, msg } => {
-                    let sink = runner.begin_on_any(slot)
-                    match move msg {
-                        .Shell { value } => shell_message(mut desk, move value)
-                        .NativeShortcut { id } => {
-                            if native_shortcut_msg(id) is .Some(m) { shell_message(mut desk, move m) }
-                        }
-                        .Cover { index, value } => match move cover_outcome(mut desk, index, move value) {
-                            .Active => {}
-                            .Cancelled => {
-                                close_covers(mut desk, mut runner)
-                                ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
-                            }
-                            .Confirmed { area, image, output } => {
-                                if desk.app.pick is .Some(task) { confirm_area(mut desk, task, area, move image, output) }
-                                close_covers(mut desk, mut runner)
-                            }
-                        }
-                        .CancelCover => {
-                            close_covers(mut desk, mut runner)
-                            ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
-                        }
-                        .Close => sink.quit()
-                    }
-                    pump = runner.end_on_any(slot, move sink)
-                }
-                .ShellChange { slot, info } => pump = runner.finish_shell_change(slot, info)
+
+            let upload_task = fork {
+                run_upload_worker(upload_req, upload_done_tx)
             }
-        }
-        clean = true
+            let stop_task = fork {
+                run_stop_recording_worker(stop_req, stop_done_tx)
+            }
+            defer {
+                std.tasks.Task.join_ok(move upload_task)
+                std.tasks.Task.join_ok(move stop_task)
+            }
+
+            attach_bg_workers(mut app, BgWorkers {
+                upload_tx: move upload_tx,
+                upload_rx: move upload_res,
+                stop_tx: move stop_tx,
+                stop_rx: move stop_res,
+            })
+            let desk = Desktop { app: move app, tray_icon: open_tray() }
+            if desk.tray_icon.is_none() { std.sys.Stdio.eprintln("ShareX-Lite: system tray unavailable") }
+            defer shutdown_desktop(move desk)
+            let runner = ui.app.Runner.open<DeskWindow, DeskMsg>()
+            defer {
+                close_covers(mut desk, mut runner)
+                runner.close()
+            }
+            runner.set_idle_wait_ms(100)
+            while !runner.should_exit() {
+                if runner.is_open(.Main) { poll_desktop(mut desk, mut runner) }
+                if runner.should_exit() { break }
+                let clean = false
+                defer { if !clean { runner.abort_turn() } }
+                runner.sh.clear()
+                declare_windows(desk, mut runner.sh)
+                runner.reconcile_windows()
+                if !runner.is_open(.Main) {
+                    std.sys.Stdio.eprintln("ShareX-Lite: could not open desktop window")
+                    return 2
+                }
+                if desk.app.pick.is_some() && desk.covers.is_none() {
+                    std.sys.Clock.sleep(std.time.millis(120))
+                    open_covers(mut desk)
+                    clean = true
+                    continue
+                }
+                if desk.job.is_some() {
+                    apply_job(mut desk)
+                    runner.invalidate(.Main)
+                    clean = true
+                    continue
+                }
+                let cover_failed = false
+                if desk.covers is .Some(covers) {
+                    for i in 0..covers.shot.len() {
+                        if !runner.is_open(.Cover { index: i.to_u32() }) { cover_failed = true }
+                    }
+                }
+                if cover_failed {
+                    close_covers(mut desk, mut runner)
+                    ui_shell.set_status(mut desk.app.shell, "Could not open a fullscreen cover on every display")
+                    clean = true
+                    continue
+                }
+                sync_hotkeys(mut desk, mut runner)
+                sync_tray(mut desk)
+                let pump = runner.begin_pre_shell()
+                loop {
+                    match move pump {
+                        .Done => {
+                            if runner.is_post_route() { break }
+                            if runner.should_exit() || runner.check_quit_after_step() {
+                                clean = true
+                                return 0
+                            }
+                            if runner.take_shell_dirty() {
+                                runner.wake_now()
+                                break
+                            }
+                            if runner.take_shell_then_step() {
+                                pump = runner.begin_step()
+                                if !(pump is .Done) { continue }
+                            }
+                            runner.reconcile_wakes()
+                            runner.begin_post_route()
+                            pump = runner.poll_and_begin_route()
+                        }
+                        .Draw { slot } => {
+                            if move runner.take_slot(slot) is .Some(live) {
+                                draw_desktop(mut desk, mut live)
+                                runner.restore_slot(slot, move live)
+                            }
+                            pump = runner.after_draw()
+                        }
+                        .On { slot, msg } => {
+                            let sink = runner.begin_on_any(slot)
+                            match move msg {
+                                .Shell { value } => shell_message(mut desk, move value)
+                                .NativeShortcut { id } => {
+                                    if native_shortcut_msg(id) is .Some(m) { shell_message(mut desk, move m) }
+                                }
+                                .Cover { index, value } => match move cover_outcome(mut desk, index, move value) {
+                                    .Active => {}
+                                    .Cancelled => {
+                                        close_covers(mut desk, mut runner)
+                                        ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
+                                    }
+                                    .Confirmed { area, image, output } => {
+                                        if desk.app.pick is .Some(task) { confirm_area(mut desk, task, area, move image, output) }
+                                        close_covers(mut desk, mut runner)
+                                    }
+                                }
+                                .CancelCover => {
+                                    close_covers(mut desk, mut runner)
+                                    ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
+                                }
+                                .Close => sink.quit()
+                            }
+                            pump = runner.end_on_any(slot, move sink)
+                        }
+                        .ShellChange { slot, info } => pump = runner.finish_shell_change(slot, info)
+                    }
+                }
+                clean = true
+            }
+            0
     }
-    0
 }

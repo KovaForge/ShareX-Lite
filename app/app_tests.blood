@@ -731,3 +731,233 @@ test "desktop starts stops and cancels a recording and adds only finished output
         assert history.count(app.db_path)? == 1
     }
 }
+
+test "failed SaveSettings keeps runtime settings intact and leaves UI dirty with error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-save-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad_dir = tmp.join("config-is-dir")?
+        std.sys.Fs.make_dir_all(bad_dir)?
+        let initial = settings.Settings {
+            save_folder: tmp.path().clone(),
+            copy_image_to_clipboard: true,
+            copy_url_to_clipboard: false,
+        }
+        let shell_cfg = build_shell_config(initial, [])
+        let app = AppState {
+            shell: ui_shell.new_state(move shell_cfg),
+            config_path: bad_dir,
+            db_path: tmp.join("history.db")?,
+            settings: move initial,
+        }
+        defer shutdown_app(move app)
+
+        // Simulate ui_shell.SaveSettings mutating shell before handle_ui_action persists to disk.
+        let _ = ui_shell.update_state(mut app.shell, .SetS3Bucket { value: "unsaved-bucket" })
+        let _ = ui_shell.update_state(mut app.shell, .ToggleS3Enabled)
+        let action = ui_shell.update_state(mut app.shell, .SaveSettings)
+        handle_ui_action(mut app, move action)
+
+        assert !app.settings.s3.enabled
+        assert app.settings.s3.bucket == ""
+        assert !app.shell.config.s3_enabled
+        assert app.shell.config.s3_bucket == ""
+        assert app.shell.draft.s3_enabled
+        assert app.shell.draft.s3_bucket == "unsaved-bucket"
+        assert ui_shell.is_settings_dirty(app.shell)
+        assert app.shell.settings_error.starts_with("Save failed:")
+        assert app.shell.status_text.starts_with("Save failed:")
+    }
+}
+
+test "async upload offload enqueues off-thread and applies completion and error via poll" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-async-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = desktop_test_state(tmp.path())
+        app.settings.s3.enabled = true
+        app.settings.s3.bucket = "test-bucket"
+        app.settings.s3.r#region = "us-east-1"
+
+        let upload_req = std.sync.Channel.unbounded<UploadJob>()
+        let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+        let stop_req = std.sync.Channel.unbounded<StopRecordingJob>()
+        let stop_res = std.sync.Channel.unbounded<StopRecordingCompletion>()
+        let upload_done_tx = upload_res.sink()
+        let stop_done_tx = stop_res.sink()
+        attach_bg_workers(mut app, BgWorkers {
+            upload_tx: upload_req.sink(),
+            upload_rx: move upload_res,
+            stop_tx: stop_req.sink(),
+            stop_rx: move stop_res,
+        })
+        defer {
+            std.sync.Sink.release(move upload_done_tx)
+            std.sync.Sink.release(move stop_done_tx)
+            std.sync.Channel.release(move upload_req)
+            std.sync.Channel.close_drain(move stop_req) { move job =>
+                let _ = recording.cancel(move job.session)
+            }
+        }
+        defer shutdown_app(move app)
+
+        history.init(app.db_path)?
+        let path = tmp.join("shot.png")?
+        let id = history.add(app.db_path, history.NewEntry {
+            created_at: 10, kind: .Region, file_path: path.clone(), width: 10, height: 10, byte_size: 4, remote_url: ""
+        })?
+        ui_shell.prepend_item(mut app.shell, ui_shell.HistoryItem {
+            id, title: "shot.png", kind_label: "Region", timestamp_label: "now",
+            file_path: path.clone(), dimensions_label: "10x10", remote_url: ""
+        })
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "AKIAEXAMPLEKEY")
+            std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "secret-example-key")
+            request_upload_capture(mut app, id, path, "Saved shot.png")
+        }
+        assert app.active_uploads == 1
+        assert app.shell.status_text == "Saved shot.png. Uploading to S3..."
+        let queued = upload_req.try_recv()
+        assert queued is .Ok(UploadJob { id: jid, .. }) && jid == id
+
+        // Deliver a failed completion and verify redaction and active counter decrement.
+        let _ = upload_done_tx.try_send(UploadCompletion {
+            id,
+            result: .Err(.HttpStatus { code: 403, body: "should-not-leak" }),
+            note_prefix: "Saved shot.png",
+        })
+        let err_poll = poll_background_jobs(mut app)
+        assert err_poll.changed
+        assert app.active_uploads == 0
+        assert app.shell.status_text.contains("HTTP 403")
+        assert !app.shell.status_text.contains("should-not-leak")
+
+        // Enqueue again and deliver a successful completion.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "AKIAEXAMPLEKEY")
+            std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "secret-example-key")
+            request_upload_capture(mut app, id, path, "")
+        }
+        let _ = upload_req.try_recv()
+        assert app.active_uploads == 1
+        assert app.shell.status_text == "Uploading to S3..."
+        let url = "https://cdn.example.invalid/shot.png"
+        let _ = upload_done_tx.try_send(UploadCompletion {
+            id,
+            result: .Ok(s3.UploadResult { public_url: url.clone(), status_code: 200 }),
+            note_prefix: "",
+        })
+        let ok_poll = poll_background_jobs(mut app)
+        assert ok_poll.changed
+        assert ok_poll.notifications.len() == 1
+        assert app.active_uploads == 0
+        assert app.shell.status_text == "Uploaded to S3"
+        assert app.shell.config.items[0].remote_url == url
+        let rows = history.list(app.db_path, 5)?
+        assert rows.len() == 1 && rows[0].remote_url == url
+    }
+}
+
+test "async stop recording runs off UI thread, guards double-stop, and uses published sibling path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let command = std.sys.command("ffmpeg")
+        std.sys.arg(mut command, "-version")
+        let available: Option<std.sys.Output> = try std.sys.Process.run(command)
+        if available.is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("sxl-async-rec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        scope {
+            let upload_req = std.sync.Channel.unbounded<UploadJob>()
+            let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+            let stop_req = std.sync.Channel.unbounded<StopRecordingJob>()
+            let stop_res = std.sync.Channel.unbounded<StopRecordingCompletion>()
+            let upload_done_tx = upload_res.sink()
+            let stop_done_tx = stop_res.sink()
+            defer {
+                std.sync.Sink.release(move upload_done_tx)
+                std.sync.Sink.release(move stop_done_tx)
+                std.sync.Channel.release(move upload_req)
+                std.sync.Channel.close_drain(move stop_req) { move job =>
+                    let _ = recording.cancel(move job.session)
+                }
+            }
+
+            let upload_task = fork { run_upload_worker(upload_req, upload_done_tx) }
+            let stop_task = fork { run_stop_recording_worker(stop_req, stop_done_tx) }
+            defer {
+                std.tasks.Task.join_ok(move upload_task)
+                std.tasks.Task.join_ok(move stop_task)
+            }
+
+            let app = desktop_test_state(tmp.path())
+            attach_bg_workers(mut app, BgWorkers {
+                upload_tx: upload_req.sink(),
+                upload_rx: move upload_res,
+                stop_tx: stop_req.sink(),
+                stop_rx: move stop_res,
+            })
+            defer shutdown_app(move app)
+
+            // Pre-create target file so recording.stop() must publish to a non-colliding sibling.
+            let target_path = tmp.join("clip.mp4")?
+            std.sys.write_text(target_path, "keep-existing-user-file")?
+
+            let plan = recording.Plan {
+                capture: recording.Command {
+                    args: ["-n", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-t", "0.4", "-pix_fmt", "yuv420p", "-c:v", "libx264", target_path.clone()]
+                },
+                after_stop: [], temporary: [], output_path: target_path.clone()
+            }
+            start_recording_plan(mut app, plan, .Mp4, 160, 120)
+            assert app.shell.is_recording && app.recording.is_some()
+
+            // StopRecording offloads immediately without blocking and guards double-stop.
+            handle_ui_action(mut app, .StopRecording)
+            assert app.stopping_recording
+            assert app.recording.is_none()
+            assert !app.shell.is_recording
+            assert app.shell.status_text == "Finalizing recording..."
+            handle_ui_action(mut app, .StopRecording)
+            request_pick(mut app, .Region)
+            assert app.pick.is_none()
+
+            // Wait directly on the completion channel (zero sleeps) then exercise poll_background_jobs.
+            let waited = if app.bg is .Some(bg) {
+                match bg.stop_rx.recv_timeout(10_000_000_000) {
+                    .Ok(done) => {
+                        let _ = stop_done_tx.try_send(move done)
+                        true
+                    }
+                    .Err(_) => false
+                }
+            } else {
+                false
+            }
+            assert waited
+            let polled = poll_background_jobs(mut app)
+            assert polled.changed
+            assert !app.stopping_recording
+            assert std.sys.Fs.read_text(target_path)? == "keep-existing-user-file"
+            let rows = history.list(app.db_path, 10)?
+            assert rows.len() == 1
+            assert rows[0].file_path != target_path
+            assert rows[0].file_path.ends_with(".mp4")
+            assert rows[0].byte_size > 0
+            assert app.shell.status_text.contains(file_basename(rows[0].file_path))
+
+            // Failed stop completion resets stopping_recording and sets clear error status.
+            app.stopping_recording = true
+            let failed_out = complete_stop_recording(mut app, StopRecordingCompletion {
+                format: .Mp4,
+                width: 160,
+                height: 120,
+                result: .Err(.Process { detail: "timeout" }),
+            })
+            assert failed_out.is_none()
+            assert !app.stopping_recording
+            assert app.shell.status_text.contains("Recording did not finish")
+        }
+    }
+}

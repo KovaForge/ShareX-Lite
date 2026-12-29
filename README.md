@@ -17,11 +17,11 @@ Target platforms: Linux (Wayland/X11), Windows, and macOS.
 
 ## Current Status
 
-ShareX-Lite is in **Stage 1** (Blood workspace scaffold, core libraries, CLI vertical slice, and unified main window skeleton). See [docs/STATUS.md](docs/STATUS.md) for what is implemented today versus planned for Stages 2 and 3.
+ShareX-Lite is in **Stage 2 integration** (core annotation, region selection, overlay, hotkey, capture RGBA, and interactive UI shell packages are implemented and unit-tested alongside `app/` wiring; several pure Stage 3 packages have also landed). Live on-screen Linux UI QA, fullscreen desktop overlay event-loop wiring, and Windows/macOS builds remain pending. See [docs/STATUS.md](docs/STATUS.md) for the full breakdown of verified versus pending items.
 
 ## Quickstart
 
-Requires Blood `0.0.25` and Clang 16+. On Linux, desktop UI builds also use standard Wayland/X11/FreeType/HarfBuzz/Fontconfig/D-Bus development headers.
+Requires Blood `0.0.25` and Clang 16+. On Linux, desktop UI builds also use Wayland/X11/FreeType/HarfBuzz/Fontconfig/D-Bus headers and `wgpu-native` `v29.0.1.1`; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for setup and the `BLOOD_CC` build wrapper.
 
 ```sh
 blood pkg fetch

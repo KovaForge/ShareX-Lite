@@ -1,0 +1,10 @@
+Package {
+    name: "annotations"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/annotations/*_tests.blood"] }
+        Batch { name: "annotations", include: ["pkg/annotations/*.blood"] }
+    ]
+}

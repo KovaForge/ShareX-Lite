@@ -87,3 +87,59 @@ test "build_capture_command routes Linux Wayland, X11, and macOS cleanly" {
     } catch { err => .Err(err) }
     assert win is .Err(.UnsupportedPlatform { os: .Windows })
 }
+
+test "demo PNG round-trips decode, crop, and re-encode with exact pixels" {
+    let demo = generate_demo_png(80, 60)?
+    let rgba = decode_png_rgba(demo.png_bytes)?
+    assert rgba.width == 80 && rgba.height == 60
+    assert rgba.pixels.len() == 80 * 60 * 4
+
+    let r = Rect { x: 12, y: 8, width: 24, height: 18 }
+    let cropped = crop_rgba(rgba, r)?
+    assert cropped.width == 24 && cropped.height == 18
+    assert cropped.pixels.len() == 24 * 18 * 4
+
+    // Verify top-left pixel matches source (12, 8).
+    let src_i = (8 * 80 + 12) * 4
+    assert cropped.pixels[0] == rgba.pixels[src_i]
+    assert cropped.pixels[1] == rgba.pixels[src_i + 1]
+    assert cropped.pixels[2] == rgba.pixels[src_i + 2]
+    assert cropped.pixels[3] == rgba.pixels[src_i + 3]
+
+    let reencoded = encode_rgba_png(cropped.width, cropped.height, cropped.pixels)?
+    assert reencoded.width == 24 && reencoded.height == 18
+    assert png_dimensions(reencoded.png_bytes) is .Some(Dimensions { width: 24, height: 18 })
+
+    let round = decode_png_rgba(reencoded.png_bytes)?
+    assert round == cropped
+}
+
+test "crop_rgba, encode_rgba_png, and decode_png_rgba reject invalid inputs" {
+    let demo = generate_demo_png(16, 12)?
+    let rgba = decode_png_rgba(demo.png_bytes)?
+
+    let oob: Result<RgbaImage, Error> = try {
+        .Ok(crop_rgba(rgba, Rect { x: 10, y: 0, width: 8, height: 4 })?)
+    } catch { err => .Err(err) }
+    assert oob is .Err(.InvalidDimensions { width: 8, height: 4 })
+
+    let zero: Result<RgbaImage, Error> = try {
+        .Ok(crop_rgba(rgba, Rect { x: 0, y: 0, width: 0, height: 4 })?)
+    } catch { err => .Err(err) }
+    assert zero is .Err(.InvalidDimensions { width: 0, height: 4 })
+
+    let overflow: Result<RgbaImage, Error> = try {
+        .Ok(crop_rgba(rgba, Rect { x: 1, y: 0, width: std.u64.MAX, height: 1 })?)
+    } catch { err => .Err(err) }
+    assert overflow is .Err(.InvalidDimensions { height: 1, .. })
+
+    let bad_len: Result<CapturedImage, Error> = try {
+        .Ok(encode_rgba_png(2, 2, [0, 0, 0])?)
+    } catch { err => .Err(err) }
+    assert bad_len is .Err(.EncodeFailed { .. })
+
+    let bad_png: Result<RgbaImage, Error> = try {
+        .Ok(decode_png_rgba(b"not-a-png")?)
+    } catch { err => .Err(err) }
+    assert bad_png is .Err(.InvalidPng { .. })
+}

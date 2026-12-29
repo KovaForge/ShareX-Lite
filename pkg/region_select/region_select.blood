@@ -1,0 +1,230 @@
+namespace region_select
+
+// Coordinates are virtual desktop pixels, with exclusive right/bottom edges.
+// Signed coordinates accommodate screens above and left of the primary one.
+@derive(Copy)
+pub struct Point { pub x: i64, pub y: i64 }
+
+@derive(Copy)
+pub struct Bounds {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+pub fn Bounds.width(b: Bounds) -> i64 { b.right - b.left }
+pub fn Bounds.height(b: Bounds) -> i64 { b.bottom - b.top }
+
+priv fn valid(b: Bounds) -> bool {
+    b.left >= -2147483648 && b.top >= -2147483648 &&
+        b.right <= 2147483647 && b.bottom <= 2147483647 &&
+        b.left < b.right && b.top < b.bottom
+}
+
+priv fn contains(b: Bounds, p: Point) -> bool {
+    p.x >= b.left && p.x < b.right && p.y >= b.top && p.y < b.bottom
+}
+
+pub fn virtual_bounds(monitors: Vec<Bounds>) -> Option<Bounds> {
+    let .Some(b) = monitors.get_cloned(0) else { return .None }
+    for m in monitors {
+        if !valid(m) { return .None }
+        b.left = std.num.min(b.left, m.left)
+        b.top = std.num.min(b.top, m.top)
+        b.right = std.num.max(b.right, m.right)
+        b.bottom = std.num.max(b.bottom, m.bottom)
+    }
+    .Some(b)
+}
+
+@derive(Copy, std.Eq)
+pub enum Handle { NW, N, NE, W, E, SW, S, SE, Interior, Outside }
+@derive(Copy)
+pub enum State { Idle, Selecting, Moving, Resizing, Ready, Confirmed, Cancelled }
+@derive(Copy)
+pub enum Key { Left, Right, Up, Down, Enter, Escape }
+
+pub struct Selection {
+    priv monitors: Vec<Bounds>
+    priv desktop: Bounds
+    priv limit: Bounds
+    priv area: Bounds
+    priv original: Bounds
+    priv anchor: Point
+    priv handle: Handle = .Outside
+    priv state: State = .Idle
+}
+
+pub fn Selection.new(monitors: Vec<Bounds>) -> Option<Selection> {
+    let .Some(b) = virtual_bounds(monitors) else { return .None }
+    .Some(Selection { monitors: monitors.clone(), desktop: b, limit: b, area: b, original: b,
+        anchor: Point { x: 0, y: 0 } })
+}
+
+pub fn Selection.state(s: Selection) -> State { s.state }
+pub fn Selection.desktop(s: Selection) -> Bounds { s.desktop }
+
+pub fn Selection.area(s: Selection) -> Option<Bounds> {
+    if s.state is .Idle || s.state is .Cancelled || !valid(s.area) { return .None }
+    .Some(s.area)
+}
+
+priv fn finished(s: Selection) -> bool { s.state is .Confirmed || s.state is .Cancelled }
+
+priv fn clamp_point(p: Point, b: Bounds) -> Point {
+    Point { x: std.num.clamp(p.x,b.left,b.right), y: std.num.clamp(p.y,b.top,b.bottom) }
+}
+
+priv fn near(x: i64, center: i64, radius: i64) -> bool {
+    x >= center-radius && x <= center+radius
+}
+
+// Shrink grip targets on small boxes to preserve a draggable interior.
+pub fn Selection.hit_test(s: Selection, p: Point) -> Handle {
+    let .Some(b) = s.area() else { return .Outside }
+    let rx = std.num.min(4,(b.width()-1)/4)
+    let ry = std.num.min(4,(b.height()-1)/4)
+    let left = near(p.x,b.left,rx)
+    let right = near(p.x,b.right,rx)
+    let top = near(p.y,b.top,ry)
+    let bottom = near(p.y,b.bottom,ry)
+    if top && left { return .NW }
+    if top && right { return .NE }
+    if bottom && left { return .SW }
+    if bottom && right { return .SE }
+    if near(p.x,b.left+b.width()/2,rx) {
+        if top { return .N }
+        if bottom { return .S }
+    }
+    if near(p.y,b.top+b.height()/2,ry) {
+        if left { return .W }
+        if right { return .E }
+    }
+    if contains(b,p) { .Interior } else { .Outside }
+}
+
+// Each new drag locks to its starting monitor. Ignore gaps in the layout.
+// Pass a single virtual_bounds rectangle to allow a spanning selection.
+pub fn Selection.pointer_down(mut s: Selection, p: Point) {
+    if !(s.state is .Idle || s.state is .Ready) { return }
+    let handle = s.hit_test(p)
+    if handle is .Outside {
+        s.limit = for m in s.monitors {
+            if contains(m,p) { break m }
+        } else { return }
+        s.area = Bounds { left: p.x, top: p.y, right: p.x, bottom: p.y }
+        s.state = .Selecting
+    } else {
+        s.state = if handle is .Interior { .Moving } else { .Resizing }
+    }
+    s.anchor = p
+    s.handle = handle
+    s.original = s.area
+}
+
+priv fn translate(b: Bounds, dx: i64, dy: i64, limit: Bounds) -> Bounds {
+    let x = std.num.clamp(b.left+dx,limit.left,limit.right-b.width())
+    let y = std.num.clamp(b.top+dy,limit.top,limit.bottom-b.height())
+    Bounds { left: x, top: y, right: x+b.width(), bottom: y+b.height() }
+}
+
+priv fn distance(a: i64, b: i64) -> i64 { std.num.max(a,b)-std.num.min(a,b) }
+
+priv fn box_from(anchor: Point, tip: Point, limit: Bounds, square: bool) -> Bounds {
+    let p = clamp_point(tip,limit)
+    if square {
+        let w = if p.x < anchor.x { anchor.x-limit.left } else { limit.right-anchor.x }
+        let h = if p.y < anchor.y { anchor.y-limit.top } else { limit.bottom-anchor.y }
+        let size = std.num.min(std.num.min(w,h),std.num.max(distance(p.x,anchor.x),distance(p.y,anchor.y)))
+        p.x = if p.x < anchor.x { anchor.x-size } else { anchor.x+size }
+        p.y = if p.y < anchor.y { anchor.y-size } else { anchor.y+size }
+    }
+    Bounds { left: std.num.min(anchor.x,p.x), top: std.num.min(anchor.y,p.y),
+        right: std.num.max(anchor.x,p.x), bottom: std.num.max(anchor.y,p.y) }
+}
+
+priv fn resize(b: Bounds, handle: Handle, dx: i64, dy: i64, limit: Bounds, square: bool) -> Bounds {
+    let west = handle is .NW || handle is .W || handle is .SW
+    let north = handle is .NW || handle is .N || handle is .NE
+    let vertical = handle is .N || handle is .S
+    let horizontal = handle is .W || handle is .E
+    let fixed = Point { x: if west { b.right } else { b.left }, y: if north { b.bottom } else { b.top } }
+    let x = if west { std.num.min(b.left+dx,b.right-1) } else { std.num.max(b.right+dx,b.left+1) }
+    let y = if north { std.num.min(b.top+dy,b.bottom-1) } else { std.num.max(b.bottom+dy,b.top+1) }
+    if vertical { x = if square { b.left+1 } else { b.right } }
+    if horizontal { y = if square { b.top+1 } else { b.bottom } }
+    box_from(fixed, Point { x: x, y: y }, limit, square)
+}
+
+pub fn Selection.pointer_move(mut s: Selection, p: Point, shift: bool) {
+    // A grip may be grabbed just outside the box. Preserve that offset.
+    let tip = Point {
+        x: std.num.clamp(p.x,s.limit.left-4,s.limit.right+4)
+        y: std.num.clamp(p.y,s.limit.top-4,s.limit.bottom+4)
+    }
+    let dx = tip.x-s.anchor.x
+    let dy = tip.y-s.anchor.y
+    if s.state is .Selecting {
+        s.area = box_from(s.anchor,tip,s.limit,shift)
+    } else if s.state is .Moving {
+        s.area = translate(s.original,dx,dy,s.limit)
+    } else if s.state is .Resizing {
+        s.area = resize(s.original,s.handle,dx,dy,s.limit,shift)
+    }
+}
+
+pub fn Selection.pointer_up(mut s: Selection, p: Point, shift: bool) {
+    if !(s.state is .Selecting || s.state is .Moving || s.state is .Resizing) { return }
+    s.pointer_move(p,shift)
+    s.state = if valid(s.area) { .Ready } else { .Idle }
+}
+
+pub fn Selection.double_click(mut s: Selection, p: Point) {
+    if (s.state is .Ready || s.state is .Moving || s.state is .Resizing) && contains(s.area,p) { s.state = .Confirmed }
+}
+
+@derive(Copy)
+pub struct Modifiers { pub fast: bool = false, pub resize: bool = false }
+
+// Fast arrows step ten pixels. Resize arrows adjust the bottom-right corner.
+pub fn Selection.key(mut s: Selection, key: Key, modifiers: Modifiers) {
+    if finished(s) { return }
+    if key is .Escape {
+        s.state = .Cancelled
+        return
+    }
+    if !(s.state is .Ready) { return }
+    if key is .Enter {
+        s.state = .Confirmed
+        return
+    }
+    let step: i64 = if modifiers.fast { 10 } else { 1 }
+    let dx = if key is .Left { -step } else if key is .Right { step } else { 0 }
+    let dy = if key is .Up { -step } else if key is .Down { step } else { 0 }
+    if modifiers.resize {
+        s.area = resize(s.area,.SE,dx,dy,s.limit,false)
+    } else {
+        s.area = translate(s.area,dx,dy,s.limit)
+    }
+}
+
+// The frame covers bounds exactly. Repeat the nearest edge pixel outside it.
+pub fn magnifier(bounds: Bounds, pixels: [u8], cursor: Point) -> Option<Vec<u8>> {
+    if !valid(bounds) { return .None }
+    let w = bounds.width().to_u64()
+    let h = bounds.height().to_u64()
+    if pixels.len % 4 != 0 || pixels.len/4 != w*h { return .None }
+    let cx = std.num.clamp(cursor.x,bounds.left,bounds.right-1) - bounds.left
+    let cy = std.num.clamp(cursor.y,bounds.top,bounds.bottom-1) - bounds.top
+    let patch: Vec<u8> = Vec.with_capacity(484)
+    for row in 0..11 {
+        let y = std.num.clamp(cy+row.to_i64()-5,0,bounds.height()-1).to_u64()
+        for col in 0..11 {
+            let x = std.num.clamp(cx+col.to_i64()-5,0,bounds.width()-1).to_u64()
+            let i = (y*w+x)*4
+            patch.push_bytes(pixels[i..i+4])
+        }
+    }
+    .Some(move patch)
+}

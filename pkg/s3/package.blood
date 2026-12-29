@@ -1,0 +1,10 @@
+Package {
+    name: "s3"
+    src: "."
+    caps: [.Env]
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/s3/*_tests.blood"] }
+        Batch { name: "s3", include: ["pkg/s3/*.blood"] }
+    ]
+}

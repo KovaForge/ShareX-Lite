@@ -1,0 +1,206 @@
+namespace tray
+
+@derive(Copy, std.Eq)
+pub enum State { Idle, Capturing, Recording, Uploading }
+
+@derive(Copy, std.Eq)
+pub enum Icon { Normal, Camera, Record, Upload }
+
+pub enum Action {
+    RegionCapture, ScrollingCapture, StartRecording, StopRecording,
+    RecentCaptures, OpenRecent { path: str }, OpenWindow, Quit
+}
+
+pub enum Dispatch { Ignored, Run { action: Action } }
+
+pub struct MenuItem {
+    pub label: str
+    pub action: Action
+    pub enabled: bool
+}
+
+pub struct Menu {
+    pub items: Vec<MenuItem>
+    pub recent: Vec<MenuItem>
+}
+
+pub struct Tray {
+    priv state: State = .Idle
+    priv started: u64 = 0
+    priv duration: u64 = 0
+    priv recent: Vec<str> = []
+    priv capacity: u64
+}
+
+pub fn Tray.new(capacity: u64) -> Tray { Tray { capacity: capacity } }
+
+pub fn Tray.state(t: Tray) -> State { t.state }
+
+// Times are monotonic seconds supplied by the caller. Retain the last duration
+// after stopping, until the next recording starts.
+pub fn Tray.elapsed(t: Tray, now: u64) -> u64 {
+    if !(t.state is .Recording) { return t.duration }
+    if now < t.started { 0 } else { now-t.started }
+}
+
+pub fn Tray.remember(mut t: Tray, path: str) {
+    if t.capacity == 0 || path.trim().is_empty() || path.contains("\0") { return }
+    t.recent.retain { entry => entry != path }
+    t.recent.push(path.clone())
+    if t.recent.len() > t.capacity {
+        let _ = t.recent.remove(0) ?? return
+    }
+}
+
+pub fn Tray.begin_upload(mut t: Tray) -> bool {
+    if !(t.state is .Idle) { return false }
+    t.state = .Uploading
+    true
+}
+
+// Pass the job's expected state to ignore late completion from another activity.
+pub fn Tray.finish(mut t: Tray, expected: State, now: u64) -> bool {
+    if expected == State.Idle || expected != t.state { return false }
+    if t.state is .Recording { t.duration = t.elapsed(now) }
+    t.state = .Idle
+    true
+}
+
+priv fn enabled(t: Tray, action: Action) -> bool {
+    match action {
+        .RegionCapture | .ScrollingCapture | .StartRecording | .Quit => t.state is .Idle,
+        .StopRecording => t.state is .Recording,
+        .OpenWindow => true,
+        .RecentCaptures => !t.recent.is_empty(),
+        .OpenRecent { path } => t.recent.contains(path),
+    }
+}
+
+// Recheck even if a menu was enabled when opened. Explicit start/stop actions
+// prevent a second click on an old menu from reversing a newer decision.
+pub fn Tray.dispatch(mut t: Tray, action: Action, now: u64) -> Dispatch {
+    if action is .RecentCaptures || !enabled(t,action) { return .Ignored }
+    match action {
+        .RegionCapture | .ScrollingCapture => { t.state = .Capturing },
+        .StartRecording => {
+            t.started = now
+            t.duration = 0
+            t.state = .Recording
+        },
+        .StopRecording => { let _ = t.finish(.Recording,now) },
+        .RecentCaptures | .OpenRecent { path: _ } | .OpenWindow | .Quit => {},
+    }
+    .Run { action: action.clone() }
+}
+
+priv fn item(t: Tray, label: str, move action: Action) -> MenuItem {
+    let active = enabled(t,action)
+    MenuItem { label: label.clone(), action: move action, enabled: active }
+}
+
+priv fn filename(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { start = i+1 }
+    }
+    path[start..path.len()].clone().replace("\n"," ").replace("\r"," ")
+}
+
+pub fn Tray.menu(t: Tray) -> Menu {
+    let toggle = if t.state is .Recording { item(t,"Stop Recording",.StopRecording) }
+        else { item(t,"Start Recording",.StartRecording) }
+    let items: Vec<MenuItem> = [
+        item(t,"Region Capture",.RegionCapture),
+        item(t,"Scrolling Capture",.ScrollingCapture),
+        move toggle,
+        item(t,"Recent Captures",.RecentCaptures),
+        item(t,"Open ShareX-Lite",.OpenWindow),
+        item(t,"Quit",.Quit)
+    ]
+    // Store full paths on menu actions so a new capture cannot retarget a click.
+    let recent: Vec<MenuItem> = []
+    let i = t.recent.len()
+    while i > 0 {
+        i -= 1
+        recent.push(MenuItem { label: filename(t.recent[i]), enabled: true,
+            action: .OpenRecent { path: t.recent[i].clone() } })
+    }
+    Menu { items: move items, recent: move recent }
+}
+
+pub fn Tray.icon(t: Tray) -> Icon {
+    match t.state {
+        .Idle => .Normal,
+        .Capturing => .Camera,
+        .Recording => .Record,
+        .Uploading => .Upload,
+    }
+}
+
+priv fn icon_name(t: Tray) -> str {
+    match t.icon() {
+        .Normal => "sharex-lite",
+        .Camera => "sharex-lite-capture",
+        .Record => "sharex-lite-recording",
+        .Upload => "sharex-lite-upload",
+    }
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn Tray.tooltip(t: Tray, now: u64) -> str {
+    match t.state {
+        .Idle => "ShareX-Lite",
+        .Capturing => "ShareX-Lite: Capturing",
+        .Uploading => "ShareX-Lite: Uploading",
+        .Recording => {
+            let n = t.elapsed(now)
+            "ShareX-Lite: Recording ${two(n/3600)}:${two(n/60%60)}:${two(n%60)}"
+        },
+    }
+}
+
+// Platform adapters supply live OS handles, image assets and the menu.
+pub struct StatusNotifierItem {
+    pub id: str = "sharex-lite"
+    pub title: str = "ShareX-Lite"
+    pub category: str = "ApplicationStatus"
+    pub status: str = "Active"
+    pub icon_name: str
+    pub tooltip: str
+}
+
+pub fn linux(t: Tray, now: u64) -> StatusNotifierItem {
+    StatusNotifierItem { icon_name: icon_name(t), tooltip: t.tooltip(now) }
+}
+
+// Full argv, including argv[0]. The body is plain text even on servers with markup.
+pub fn notify_send(summary: str, body: str) -> Vec<str> {
+    let text = body.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    ["notify-send","--app-name=ShareX-Lite","--icon=sharex-lite","--",summary.clone(),move text]
+}
+
+pub struct ShellNotifyIcon {
+    pub id: u32 = 1
+    // NIF_MESSAGE | NIF_ICON | NIF_TIP, with callback WM_APP + 1.
+    pub flags: u32 = 7
+    pub callback: u32 = 0x8001
+    pub icon: Icon
+    pub tip: str
+}
+
+pub fn windows(t: Tray, now: u64) -> ShellNotifyIcon {
+    ShellNotifyIcon { icon: t.icon(), tip: t.tooltip(now) }
+}
+
+pub struct NSStatusItem {
+    pub image_name: str
+    pub tooltip: str
+    pub template_image: bool
+}
+
+pub fn macos(t: Tray, now: u64) -> NSStatusItem {
+    NSStatusItem { image_name: icon_name(t), tooltip: t.tooltip(now), template_image: !(t.state is .Recording) }
+}

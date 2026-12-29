@@ -1,0 +1,169 @@
+namespace scrolling
+
+pub struct Frame {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+pub enum StitchError { Empty, InvalidFrame, SizeMismatch, NoOverlap, InvalidOptions }
+
+@derive(Copy)
+pub struct Options {
+    pub min_overlap: u64 = 1
+    // Maximum mean absolute channel difference on any matched row.
+    pub tolerance: u8 = 0
+}
+
+priv fn valid(f: Frame) -> bool {
+    f.width > 0 && f.height > 0 && f.pixels.len() % 4 == 0 &&
+        f.pixels.len() / 4 / f.width == f.height && f.pixels.len() / 4 % f.width == 0
+}
+
+// Precompute 64-bit FNV-1a hash per row for O(W*H) exact-match rejection.
+@overflow(wrap)
+priv fn row_hash(f: Frame, y: u64) -> u64 {
+    let stride = f.width * 4
+    let base = y * stride
+    let h: u64 = 14695981039346656037
+    for i in 0..stride {
+        h ^= f.pixels[base + i].to_u64()
+        h *= 1099511628211
+    }
+    h
+}
+
+priv fn frame_row_hashes(f: Frame) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.with_capacity(f.height)
+    for y in 0..f.height {
+        hashes.push(row_hash(f, y))
+    }
+    move hashes
+}
+
+// Sparse sample lower bound: if sampled byte diffs alone exceed limit, full SAD must too.
+priv fn sparse_rejects(a: Frame, y: u64, b: Frame, z: u64, limit: u64) -> bool {
+    let stride = a.width * 4
+    if stride <= 32 { return false }
+    let step = stride / 16
+    let off_a = y * stride
+    let off_b = z * stride
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < stride {
+        let p = a.pixels[off_a + i]
+        let q = b.pixels[off_b + i]
+        sum += (if p > q { p - q } else { q - p }).to_u64()
+        if sum > limit { return true }
+        i += step
+    }
+    false
+}
+
+// Reject a candidate as soon as its row budget is exhausted.
+priv fn sad(a: Frame, y: u64, b: Frame, z: u64, tolerance: u8) -> Option<u64> {
+    let stride = a.width * 4
+    let limit = stride * tolerance.to_u64()
+    if tolerance > 0 && sparse_rejects(a, y, b, z, limit) { return .None }
+    let off_a = y * stride
+    let off_b = z * stride
+    let sum: u64 = 0
+    for i in 0..stride {
+        let p = a.pixels[off_a + i]
+        let q = b.pixels[off_b + i]
+        sum += (if p > q { p - q } else { q - p }).to_u64()
+        if sum > limit { return .None }
+    }
+    .Some(sum)
+}
+
+priv fn overlap(
+    a: Frame,
+    hashes_a: Vec<u64>,
+    b: Frame,
+    hashes_b: Vec<u64>,
+    top: u64,
+    end: u64,
+    options: Options,
+) -> u64 {
+    let n = end - top - 1
+    let best: u64 = 0
+    let score = std.u64.MAX
+    while n >= options.min_overlap {
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let ra = end - n + i
+            let rb = top + i
+            if options.tolerance == 0 && hashes_a[ra] != hashes_b[rb] { break }
+            let .Some(delta) = sad(a, ra, b, rb, options.tolerance) else { break }
+            total += delta
+            i += 1
+        }
+        if i == n {
+            if total == 0 { return n }
+            if total * 1024 / n < score {
+                best = n
+                score = total * 1024 / n
+            }
+        }
+        n -= 1
+    }
+    best
+}
+
+priv fn append_rows(mut out: Frame, f: Frame, start: u64, end: u64) {
+    let stride = f.width * 4
+    out.pixels.push_bytes(f.pixels.view_of()[start * stride..end * stride])
+    out.height += end - start
+}
+
+pub fn stitch_frames(frames: Vec<Frame>) -> Result<Frame, StitchError> {
+    stitch_with(frames, Options {})
+}
+
+// Keep stationary chrome once. A repeated frame terminates the capture.
+pub fn stitch_with(frames: Vec<Frame>, options: Options) -> Result<Frame, StitchError> {
+    if frames.is_empty() { return .Err(.Empty) }
+    if options.min_overlap == 0 { return .Err(.InvalidOptions) }
+    if !valid(frames[0]) { return .Err(.InvalidFrame) }
+    let w = frames[0].width
+    let h = frames[0].height
+    let top = h
+    let footer = h
+    let count: u64 = 1
+    for i in 1..frames.len() {
+        if frames[i].width != w || frames[i].height != h { return .Err(.SizeMismatch) }
+        if !valid(frames[i]) { return .Err(.InvalidFrame) }
+        let t: u64 = 0
+        while t < h && sad(frames[i-1], t, frames[i], t, 0).is_some() { t += 1 }
+        if t == h { break }
+        top = std.num.min(top, t)
+        let f: u64 = 0
+        while f < footer && sad(frames[i-1], h-1-f, frames[i], h-1-f, 0).is_some() { f += 1 }
+        footer = f
+        count += 1
+    }
+    if count == 1 { return .Ok(frames[0].clone()) }
+    let end = h - footer
+    let all_hashes: Vec<Vec<u64>> = Vec.with_capacity(count)
+    for i in 0..count {
+        all_hashes.push(frame_row_hashes(frames[i]))
+    }
+    let overlaps: Vec<u64> = Vec.with_capacity(count - 1)
+    let total_height = end + (h - end)
+    for i in 1..count {
+        let n = overlap(frames[i-1], all_hashes[i-1], frames[i], all_hashes[i], top, end, options)
+        if n == 0 { return .Err(.NoOverlap) }
+        overlaps.push(n)
+        total_height += end - (top + n)
+    }
+    let out = Frame { width: w, height: 0, pixels: Vec.with_capacity(w * 4 * total_height) }
+    append_rows(mut out, frames[0], 0, end)
+    for i in 1..count {
+        append_rows(mut out, frames[i], top + overlaps[i-1], end)
+    }
+    append_rows(mut out, frames[count-1], end, h)
+    .Ok(move out)
+}

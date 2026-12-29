@@ -29,9 +29,26 @@ pub fn main() -> u8 {
                         []
                     }
                 }
+                let app_settings = loaded.clone()
                 let shell_config = build_shell_config(loaded, entries.view_of())
+                let app_state = AppState {
+                    shell: ui_shell.new_state(move shell_config),
+                    config_path: config_file,
+                    db_path: hist_file,
+                    settings: move app_settings,
+                }
                 provide { ui.WindowHost } {
-                    ui_shell.run(move shell_config)
+                    ui.app.run(
+                        "ShareX-Lite",
+                        980.0,
+                        660.0,
+                        move app_state,
+                        { s, mut v => ui_shell.draw(s.shell, mut v) },
+                        { mut s, move msg, mut _cmds => {
+                            let action = ui_shell.update_state(mut s.shell, move msg)
+                            handle_ui_action(mut s, move action)
+                        } },
+                    )
                 }
             }
             other => exec_command(other)

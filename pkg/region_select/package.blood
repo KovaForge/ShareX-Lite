@@ -1,0 +1,10 @@
+Package {
+    name: "region_select"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/region_select/*_tests.blood"] }
+        Batch { name: "region_select", include: ["pkg/region_select/*.blood"] }
+    ]
+}

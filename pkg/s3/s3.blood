@@ -1,0 +1,214 @@
+namespace s3
+
+// Note: Blood's `std.crypto` is pre-alpha and unaudited. Stage 3 upload
+// transport must use OS TLS rather than Blood's `pkg/tls`.
+
+// Endpoints and public domains are HTTPS origins. The public origin maps
+// directly to the bucket root. Keys and prefixes are raw UTF-8, never pre-encoded.
+pub struct Config {
+    pub bucket: str
+    pub aws_region: str
+    pub endpoint: str = ""
+    pub path_style: bool = false
+    pub prefix: str = ""
+    pub public_domain: str = ""
+}
+
+@derive(Copy)
+pub enum Error { InvalidBucket, InvalidRegion, InvalidEndpoint, InvalidKey, InvalidDate, MissingCredentials, InvalidCredentials, InvalidContentType }
+
+pub struct Destination {
+    pub host: str
+    pub path: str
+    pub upload_url: str
+    pub public_url: str
+}
+
+// Transient request data includes authorization and possibly a session token.
+// Send only to the signed origin, without redirects. Never persist or log it.
+pub struct SignedPut {
+    pub destination: Destination
+    pub headers: Map<str, str>
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn label(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !digit(c) && !(c >= 'a' && c <= 'z') && c != '-' { return false }
+    }
+    true
+}
+
+priv fn dns(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    for part in s.split(".") {
+        if !label(part) { return false }
+    }
+    true
+}
+
+priv fn authority(url: str) -> Result<str, Error> {
+    if !url.starts_with("https://") { return .Err(.InvalidEndpoint) }
+    let end = if url.ends_with("/") { url.len()-1 } else { url.len() }
+    if end <= 8 { return .Err(.InvalidEndpoint) }
+    let host = url[8..end].clone()
+    let parts = host.split(":")
+    if parts.is_empty() || parts.len() > 2 || !dns(parts[0]) { return .Err(.InvalidEndpoint) }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? 0
+        if port == 0 || port > 65535 || parts[1] != "$port" { return .Err(.InvalidEndpoint) }
+    }
+    .Ok(move host)
+}
+
+priv fn encode_key(key: str) -> Result<str, Error> {
+    if key.is_empty() || key.len() > 1024 || key.starts_with("/") { return .Err(.InvalidKey) }
+    for part in key.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return .Err(.InvalidKey) }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            c == '-' || c == '_' || c == '.' || c == '~' || c == '/' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    .Ok(out.to_str() ?? return .Err(.InvalidKey))
+}
+
+pub fn destination(c: Config, name: str) -> Result<Destination, Error> {
+    if c.bucket.len() < 3 || c.bucket.len() > 63 || !dns(c.bucket) { return .Err(.InvalidBucket) }
+    if !label(c.aws_region) { return .Err(.InvalidRegion) }
+    if name.is_empty() { return .Err(.InvalidKey) }
+    let sep = if c.prefix.is_empty() || c.prefix.ends_with("/") { "" } else { "/" }
+    let key = encode_key("${c.prefix}$sep$name")?
+    let origin = if c.endpoint.is_empty() { "s3.${c.aws_region}.amazonaws.com" } else { authority(c.endpoint)? }
+    let host = if c.path_style { origin.clone() } else { "${c.bucket}.$origin" }
+    let path = if c.path_style { "/${c.bucket}/$key" } else { "/$key" }
+    let upload = "https://$host$path"
+    let public_url = if c.public_domain.is_empty() { upload.clone() } else {
+        let domain = authority(c.public_domain)?
+        "https://$domain/$key"
+    }
+    .Ok(Destination { host: move host, path: move path, upload_url: move upload, public_url: move public_url })
+}
+
+priv fn timestamp(s: str) -> bool {
+    if s.len() != 16 || s.byte(8) != 'T' || s.byte(15) != 'Z' { return false }
+    for i in 0..16 {
+        if i != 8 && i != 15 && !digit(s.byte(i)) { return false }
+    }
+    let date = "${s[0..4]}-${s[4..6]}-${s[6..8]}T${s[9..11]}:${s[11..13]}:${s[13..15]}Z"
+    let _ = std.time.parse_rfc3339(date) ?? return false
+    true
+}
+
+priv fn visible(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 33 || s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn mac(key: [u8], data: str) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, std.bytes.of_str(data))
+}
+
+priv fn signature(secret: str, date: str, c: Config, message: str) -> str {
+    let seed = std.bytes.Bytes.new()
+    seed.push_str("AWS4")
+    seed.push_str(secret)
+    let day = mac(seed.view_of(), date)
+    let bytes = seed.slice_mut(0, seed.len())
+    std.mem.volatile_zero(mut bytes)
+    let location = mac(day, c.aws_region)
+    std.mem.volatile_zero(mut day)
+    let service = mac(location, "s3")
+    std.mem.volatile_zero(mut location)
+    let signing = mac(service, "aws4_request")
+    std.mem.volatile_zero(mut service)
+    let result = std.enc.hex_32(mac(signing, message))
+    std.mem.volatile_zero(mut signing)
+    move result
+}
+
+priv fn valid_content_type(ct: str) -> bool {
+    for i in 0..ct.len() {
+        let b = ct.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn sort_keys(mut keys: Vec<str>) {
+    for i in 1..keys.len() {
+        let j = i
+        while j > 0 && keys[j - 1] > keys[j] {
+            let tmp = keys[j - 1].clone()
+            keys[j - 1] = keys[j].clone()
+            keys[j] = move tmp
+            j -= 1
+        }
+    }
+}
+
+// Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
+// Non-empty `content_type` is included and signed as the `content-type` header.
+pub fn sign_put_typed(
+    c: Config,
+    name: str,
+    content_type: str,
+    payload: [u8],
+    utc: str,
+) -> Result<SignedPut, Error> needs { std.sys.Env } {
+    let dest = destination(c, name)?
+    if !timestamp(utc) { return .Err(.InvalidDate) }
+    if !valid_content_type(content_type) { return .Err(.InvalidContentType) }
+    let .Some(id) = std.sys.Env.var_non_empty("SHAREX_S3_ACCESS_KEY_ID") else { return .Err(.MissingCredentials) }
+    let .Some(secret) = std.sys.Env.var_non_empty("SHAREX_S3_SECRET_ACCESS_KEY") else { return .Err(.MissingCredentials) }
+    let token = std.sys.Env.var("SHAREX_S3_SESSION_TOKEN") ?? ""
+    if !visible(id) || !visible(secret) || !visible(token) || id.contains("/") || id.contains(",") {
+        return .Err(.InvalidCredentials)
+    }
+    let hash = std.enc.hex_32(std.crypto.sha256(payload))
+    let headers: Map<str, str> = Map.new()
+    headers.insert("host", dest.host.clone())
+    headers.insert("x-amz-content-sha256", hash.clone())
+    headers.insert("x-amz-date", utc.clone())
+    if !content_type.is_empty() { headers.insert("content-type", content_type.clone()) }
+    if !token.is_empty() { headers.insert("x-amz-security-token", token.clone()) }
+    // Sort signed header names explicitly regardless of Map insertion order.
+    let sorted_keys: Vec<str> = []
+    for key in headers.keys_view() {
+        sorted_keys.push(key.clone())
+    }
+    sort_keys(mut sorted_keys)
+    let names = ""
+    let block = ""
+    for key in sorted_keys {
+        if !names.is_empty() { names.push(";") }
+        names.push(key)
+        let value = headers.get(key) ?? return .Err(.InvalidCredentials)
+        block.push("$key:$value\n")
+    }
+    let canonical = "PUT\n${dest.path}\n\n$block\n$names\n$hash"
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical)))
+    let day = utc[0..8].clone()
+    let scope = "$day/${c.aws_region}/s3/aws4_request"
+    let message = "AWS4-HMAC-SHA256\n$utc\n$scope\n$digest"
+    let sig = signature(secret, day, c, message)
+    headers.insert("Authorization", "AWS4-HMAC-SHA256 Credential=$id/$scope, SignedHeaders=$names, Signature=$sig")
+    .Ok(SignedPut { destination: move dest, headers: move headers })
+}
+
+// Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
+pub fn sign_put(c: Config, name: str, payload: [u8], utc: str) -> Result<SignedPut, Error> needs { std.sys.Env } {
+    sign_put_typed(c, name, "", payload, utc)
+}

@@ -25,6 +25,14 @@ pub struct CapturedImage {
     pub png_bytes: Vec<u8>
 }
 
+/// Decoded RGBA8 pixel buffer suitable for cropping and annotation compositing.
+@derive(std.Eq, std.Show)
+pub struct RgbaImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
 /// Recoverable errors raised while capturing, encoding, or inspecting images.
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -211,6 +219,70 @@ pub fn generate_demo_png(width: u64, height: u64) -> CapturedImage fails { Error
         err => fail .EncodeFailed { detail: "$err" }
     }
     CapturedImage { width, height, png_bytes }
+}
+
+/// Encodes raw RGBA8 pixel bytes into a PNG `CapturedImage`.
+pub fn encode_rgba_png(width: u64, height: u64, pixels: [u8]) -> CapturedImage fails { Error } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        fail .InvalidDimensions { width, height }
+    }
+    let pixel_count = width * height
+    if pixel_count > image.MAX_RASTER_PIXELS {
+        fail .InvalidDimensions { width, height }
+    }
+    let expected_len = pixel_count * 4
+    if pixels.len() != expected_len {
+        fail .EncodeFailed { detail: "expected $expected_len RGBA bytes, got ${pixels.len()}" }
+    }
+    let owned: Vec<u8> = Vec.with_capacity(expected_len)
+    owned.push_bytes(pixels)
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move owned }
+    let png_bytes = image.png_encode(img) catch {
+        err => fail .EncodeFailed { detail: "$err" }
+    }
+    CapturedImage { width, height, png_bytes }
+}
+
+/// Decodes PNG bytes into an RGBA8 pixel buffer using Blood's `image` package.
+pub fn decode_png_rgba(bytes: [u8]) -> RgbaImage fails { Error } {
+    if png_dimensions(bytes) is .None {
+        fail .InvalidPng { detail: "input is not a valid PNG image" }
+    }
+    let decoded = image.png_decode(bytes, image.Caps.default(), .Libpng) catch {
+        err => fail .InvalidPng { detail: "$err" }
+    }
+    RgbaImage {
+        width: decoded.w.to_u64(),
+        height: decoded.h.to_u64(),
+        pixels: move decoded.pixels,
+    }
+}
+
+/// Extracts `r#region` from an RGBA8 image buffer without modifying the source.
+pub fn crop_rgba(img: RgbaImage, r#region: Rect) -> RgbaImage fails { Error } {
+    if img.width == 0 || img.height == 0 || img.pixels.len() != img.width * img.height * 4 {
+        fail .InvalidDimensions { width: img.width, height: img.height }
+    }
+    if r#region.width == 0 || r#region.height == 0
+        || r#region.x > img.width
+        || r#region.y > img.height
+        || r#region.width > img.width - r#region.x
+        || r#region.height > img.height - r#region.y {
+        fail .InvalidDimensions { width: r#region.width, height: r#region.height }
+    }
+    let src_stride = img.width * 4
+    let row_bytes = r#region.width * 4
+    let out_pixels: Vec<u8> = Vec.with_capacity(row_bytes * r#region.height)
+    let src_view = img.pixels.view_of()
+    for row in 0..r#region.height {
+        let start = (r#region.y + row) * src_stride + r#region.x * 4
+        out_pixels.push_bytes(src_view[start..start + row_bytes])
+    }
+    RgbaImage {
+        width: r#region.width,
+        height: r#region.height,
+        pixels: move out_pixels,
+    }
 }
 
 priv fn build_capture_command(

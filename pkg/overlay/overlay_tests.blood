@@ -208,3 +208,106 @@ test "composite renders committed and pending Blur Pixelate Step without mutatin
     assert committed.pixels == preview.pixels
     assert s.frozen.pixels == frozen_copy
 }
+
+test "pending pointer moves reuse the committed crop until history or selection changes" {
+    let s = ready()?
+    let _ = click(mut s,8)?
+    rectangle(mut s,-260,50,40,40)
+    assert s.committed.is_some() && s.committed_area == s.area()
+    // Change a backdrop pixel after the cache has been built. A rebuild during
+    // the following pending drag would make this pixel appear in the preview.
+    let offset = (30*640+40)*4
+    s.frozen.pixels[offset] = 71
+    let _ = click(mut s,4)?
+    let _ = dispatch(mut s,.Down(point(-260,40)))
+    let _ = dispatch(mut s,.Motion { at: point(-240,40), shift: false })
+    let .Some(preview) = s.composite() else { fail std.NotFound {} }
+    assert preview.pixels[0] == 19
+    let _ = dispatch(mut s,.PointerCancelled)
+    let _ = click(mut s,13)?
+    assert s.committed.is_none()
+    let .Some(clean) = s.composite() else { fail std.NotFound {} }
+    assert clean.pixels[0] == 71
+    let _ = click(mut s,14)?
+    assert s.committed.is_some() && s.count() == 1
+    let _ = click(mut s,0)?
+    let old = s.committed_area
+    rectangle(mut s,-210,70,5,7)
+    assert s.committed.is_some() && s.committed_area == s.area() && s.committed_area != old
+}
+
+priv fn cover_shot() -> ui.DisplayShot {
+    ui.DisplayShot { name: "Left", origin_x: -320, origin_y: 0, width_pt: 320.0, height_pt: 360.0,
+        scale: 1.0, pixel_w: 320, pixel_h: 360, rgba: Vec.filled(320*360*4,255) }
+}
+
+priv struct CoverTest {
+    ov: Overlay
+    shot: ui.DisplayShot
+    outcome: Outcome = .Active
+}
+
+priv fn draw_test_cover(s: CoverTest, mut v: ui.View<CoverMsg>) {
+    draw_cover(s.ov,s.shot,0,ui.ImageId { raw: 1 },mut v)
+}
+
+priv fn on_test_cover(mut s: CoverTest, move msg: CoverMsg, move cmds: ui.Cmds<CoverMsg>) -> ui.Cmds<CoverMsg> {
+    s.outcome = apply_cover_msg(mut s.ov,s.shot,move msg)
+    cmds
+}
+
+test "cover view routes pointer gestures and keyboard shortcuts on a negative monitor" {
+    let s = CoverTest { ov: screen()?, shot: cover_shot() }
+    let w = ui.Scene.open<CoverMsg>(128,320.0,360.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw_test_cover)
+    w.input_with(mut s,.Down { x: 40.0, y: 45.0 },draw_test_cover,on_test_cover)
+    w.input_with(mut s,.Move { x: 200.0, y: 135.0 },draw_test_cover,on_test_cover)
+    w.input_with(mut s,.Up { x: 200.0, y: 135.0 },draw_test_cover,on_test_cover)
+    let .Some(b) = s.ov.area() else { fail std.NotFound {} }
+    assert b == bounds(-280,45,160,90)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw_test_cover)
+    let .Some(bar) = s.ov.toolbar() else { fail std.NotFound {} }
+    let tx = (bar.bounds.left+320+bar.cell_w+bar.cell_w/2).to_f32()
+    let ty = (bar.bounds.top+bar.cell_h/2).to_f32()
+    w.input_with(mut s,.Down { x: tx, y: ty },draw_test_cover,on_test_cover)
+    w.input_with(mut s,.Up { x: tx, y: ty },draw_test_cover,on_test_cover)
+    assert s.ov.tool() is .Rect
+    rectangle(mut s.ov,-270,55,15,15)
+    assert s.ov.count() == 1
+    w.input_with(mut s,.Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } },draw_test_cover,on_test_cover)
+    assert s.ov.count() == 0
+    w.input_with(mut s,.Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true, shift: true } },draw_test_cover,on_test_cover)
+    assert s.ov.count() == 1
+    w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw_test_cover,on_test_cover)
+    assert s.outcome is .Confirmed { output: .Accept, .. }
+}
+
+test "cover projects the synced preview only over the current selection" {
+    let s = ready()?
+    let shot = cover_shot()
+    let _ = click(mut s,1)?
+    rectangle(mut s,-270,45,15,15)
+    let view_before = ui.View.new<CoverMsg>(128,320.0,360.0)
+    draw_cover(s,shot,0,ui.ImageId { raw: 1 },mut view_before)
+    let .Some(area) = s.area() else { fail std.NotFound {} }
+    s.cover_previews.insert(0,CoverPreview { image: ui.ImageId { raw: 2 }, area, revision: s.preview_revision })
+    let view_after = ui.View.new<CoverMsg>(128,320.0,360.0)
+    draw_cover(s,shot,0,ui.ImageId { raw: 1 },mut view_after)
+    assert view_after.node_count() == view_before.node_count()+2
+    assert apply_cover_msg(mut s,shot,.Input(.Action(.Cancel))) is .Cancelled
+}
+
+test "cover setup preserves native pixels and maps mixed density displays" {
+    let low = ui.DisplayShot { name: "Left", origin_x: -2, origin_y: 0, width_pt: 2.0, height_pt: 1.0,
+        scale: 1.0, pixel_w: 2, pixel_h: 1, rgba: [10,0,0,255, 20,0,0,255] }
+    let high = ui.DisplayShot { name: "Right", origin_x: 0, origin_y: 0, width_pt: 1.0, height_pt: 1.0,
+        scale: 2.0, pixel_w: 2, pixel_h: 2, rgba: [30,0,0,255,40,0,0,255,50,0,0,255,60,0,0,255] }
+    let .Some(s) = create_from_displays([move low,move high]) else { fail std.NotFound {} }
+    assert s.frozen.width == 6 && s.frozen.height == 2
+    assert s.frozen.pixels[0] == 10 && s.frozen.pixels[4] == 10
+    assert s.frozen.pixels[8] == 20 && s.frozen.pixels[12] == 20
+    assert s.frozen.pixels[16] == 30 && s.frozen.pixels[44] == 60
+    let .Some(at) = cover_point(s,1,0.5,0.5) else { fail std.NotFound {} }
+    assert at.x == 1 && at.y == 1
+}

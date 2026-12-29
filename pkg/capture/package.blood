@@ -4,7 +4,7 @@ Package {
     src: "."
     caps: [.Clock, .Env, .Fs, .Process]
     deps: [
-        Dep { name: "image", source: .Blood }
+        Dep { name: "image", source: .Git { url: "https://github.com/ShareX/blood", rev: "25bc0c99d2588fb1940b595c2afdadb09d6bc0e0", path: "pkg/image" } }
     ]
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/capture/*_tests.blood"] }

@@ -1,7 +1,8 @@
 namespace s3
 
-// Note: Blood's `std.crypto` is pre-alpha and unaudited. Stage 3 upload
-// transport must use OS TLS rather than Blood's `pkg/tls`.
+// Note: Blood's `std.crypto` is pre-alpha and unaudited. HTTPS upload transport
+// uses OS TLS through the system `curl` binary (`curl` on POSIX, `curl.exe` on
+// Windows) with config and headers passed strictly over stdin (`--config -`).
 
 // Endpoints and public domains are HTTPS origins. The public origin maps
 // directly to the bucket root. Keys and prefixes are raw UTF-8, never pre-encoded.
@@ -14,8 +15,33 @@ pub struct Config {
     pub public_domain: str = ""
 }
 
-@derive(Copy)
+/// AWS credentials used to sign S3 PUT requests. Never log or persist secrets.
+pub struct Credentials {
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub session_token: str = ""
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub enum Error { InvalidBucket, InvalidRegion, InvalidEndpoint, InvalidKey, InvalidDate, MissingCredentials, InvalidCredentials, InvalidContentType }
+
+/// Errors returned by live S3 uploads over OS-TLS `curl`.
+@derive(std.Eq, std.Show)
+pub enum UploadError {
+    Sign { error: Error }
+    InvalidConfig { detail: str }
+    Io { detail: str }
+    Process { detail: str }
+    HttpStatus { code: u16, body: str }
+    InvalidResponse { detail: str }
+}
+
+/// Result of a completed HTTP 2xx S3 PUT upload.
+@derive(std.Eq, std.Show)
+pub struct UploadResult {
+    pub public_url: str
+    pub status_code: u16
+}
 
 pub struct Destination {
     pub host: str
@@ -159,21 +185,53 @@ priv fn sort_keys(mut keys: Vec<str>) {
     }
 }
 
-// Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
-// Non-empty `content_type` is included and signed as the `content-type` header.
-pub fn sign_put_typed(
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Returns the current UTC timestamp formatted for AWS SigV4 (`YYYYMMDDTHHMMSSZ`).
+pub fn now_amz_date() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    let y = dt.date.year.to_i64()
+    let m = dt.date.month.to_i64()
+    let d = dt.date.day.to_i64()
+    let hh = dt.time.hour.to_i64()
+    let mm = dt.time.minute.to_i64()
+    let ss = dt.time.second.to_i64()
+    let yr = if y < 1000 { "0$y" } else { "$y" }
+    "$yr${two_digits(m)}${two_digits(d)}T${two_digits(hh)}${two_digits(mm)}${two_digits(ss)}Z"
+}
+
+/// Reads S3 credentials from `SHAREX_S3_ACCESS_KEY_ID`, `SHAREX_S3_SECRET_ACCESS_KEY`,
+/// and optional `SHAREX_S3_SESSION_TOKEN`.
+pub fn credentials_from_env() -> Result<Credentials, Error> needs { std.sys.Env } {
+    let .Some(id) = std.sys.Env.var_non_empty("SHAREX_S3_ACCESS_KEY_ID") else { return .Err(.MissingCredentials) }
+    let .Some(secret) = std.sys.Env.var_non_empty("SHAREX_S3_SECRET_ACCESS_KEY") else { return .Err(.MissingCredentials) }
+    let token = std.sys.Env.var("SHAREX_S3_SESSION_TOKEN") ?? ""
+    .Ok(Credentials {
+        access_key_id: move id,
+        secret_access_key: move secret,
+        session_token: move token,
+    })
+}
+
+/// Signs an S3 PUT request using caller-supplied credentials (pure, no env reads).
+pub fn sign_put_with_creds(
     c: Config,
     name: str,
     content_type: str,
     payload: [u8],
+    creds: Credentials,
     utc: str,
-) -> Result<SignedPut, Error> needs { std.sys.Env } {
+) -> Result<SignedPut, Error> {
     let dest = destination(c, name)?
     if !timestamp(utc) { return .Err(.InvalidDate) }
     if !valid_content_type(content_type) { return .Err(.InvalidContentType) }
-    let .Some(id) = std.sys.Env.var_non_empty("SHAREX_S3_ACCESS_KEY_ID") else { return .Err(.MissingCredentials) }
-    let .Some(secret) = std.sys.Env.var_non_empty("SHAREX_S3_SECRET_ACCESS_KEY") else { return .Err(.MissingCredentials) }
-    let token = std.sys.Env.var("SHAREX_S3_SESSION_TOKEN") ?? ""
+    let id = creds.access_key_id
+    let secret = creds.secret_access_key
+    let token = creds.session_token
+    if id.is_empty() || secret.is_empty() { return .Err(.MissingCredentials) }
     if !visible(id) || !visible(secret) || !visible(token) || id.contains("/") || id.contains(",") {
         return .Err(.InvalidCredentials)
     }
@@ -209,6 +267,249 @@ pub fn sign_put_typed(
 }
 
 // Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
+// Non-empty `content_type` is included and signed as the `content-type` header.
+pub fn sign_put_typed(
+    c: Config,
+    name: str,
+    content_type: str,
+    payload: [u8],
+    utc: str,
+) -> Result<SignedPut, Error> needs { std.sys.Env } {
+    let _ = destination(c, name)?
+    if !timestamp(utc) { return .Err(.InvalidDate) }
+    if !valid_content_type(content_type) { return .Err(.InvalidContentType) }
+    let creds = credentials_from_env()?
+    sign_put_with_creds(c, name, content_type, payload, creds, utc)
+}
+
+// Caller supplies UTC in basic ISO 8601 form, e.g. 20260102T030405Z.
 pub fn sign_put(c: Config, name: str, payload: [u8], utc: str) -> Result<SignedPut, Error> needs { std.sys.Env } {
     sign_put_typed(c, name, "", payload, utc)
+}
+
+/// Escapes `\` and `"` for curl `--config -` quoted strings and rejects `\r`, `\n`, `\0`.
+priv fn escape_curl_value(value: str) -> Result<str, UploadError> {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\r' || b == '\n' || b == '\0' {
+            return .Err(.InvalidConfig { detail: "control character forbidden in curl config value" })
+        }
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    .Ok(out.to_str() ?? return .Err(.InvalidConfig { detail: "invalid UTF-8 in curl config value" }))
+}
+
+/// Formats a signed PUT request and file path as a curl `--config -` stdin document.
+/// Headers and URL are never passed in `argv`, preventing credential exposure in process lists.
+pub fn build_curl_config(signed: SignedPut, file_path: str) -> Result<str, UploadError> {
+    if file_path.is_empty() {
+        return .Err(.InvalidConfig { detail: "upload file path must not be empty" })
+    }
+    let url = escape_curl_value(signed.destination.upload_url)?
+    let path = escape_curl_value(file_path)?
+    let out = ""
+    out.push("url = \"$url\"\n")
+    out.push("request = \"PUT\"\n")
+    out.push("upload-file = \"$path\"\n")
+    let sorted_keys: Vec<str> = []
+    for key in signed.headers.keys_view() {
+        sorted_keys.push(key.clone())
+    }
+    sort_keys(mut sorted_keys)
+    for key in sorted_keys {
+        let k = escape_curl_value(key)?
+        let val = signed.headers.get(key) ?? return .Err(.InvalidConfig { detail: "missing header value" })
+        let v = escape_curl_value(val)?
+        out.push("header = \"$k: $v\"\n")
+    }
+    .Ok(move out)
+}
+
+/// Returns the platform system `curl` executable name (`curl.exe` on Windows, `curl` on POSIX).
+pub fn curl_program() -> str {
+    if std.os.target() is .Windows { "curl.exe" } else { "curl" }
+}
+
+priv fn curl_args() -> Vec<str> {
+    [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--max-redirs", "0",
+        "--proto", "=https",
+        "--proto-redir", "-all",
+        "--connect-timeout", "15",
+        "--max-time", "120",
+        "--write-out", "\n%{http_code}",
+        "--config", "-",
+    ]
+}
+
+priv fn is_s3_secret_env_key(key: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        let k = std.text.ascii_lower_str(key)
+        k == "sharex_s3_access_key_id" || k == "sharex_s3_secret_access_key" || k == "sharex_s3_session_token"
+    } else {
+        key == "SHAREX_S3_ACCESS_KEY_ID" || key == "SHAREX_S3_SECRET_ACCESS_KEY" || key == "SHAREX_S3_SESSION_TOKEN"
+    }
+}
+
+priv fn filter_curl_env(entries: Vec<str>, case_insensitive: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries {
+        if entry.contains("\0") { continue }
+        let eq = std.text.find_byte_in(entry, 0, entry.len(), 61u8)
+        if eq == 0 || eq >= entry.len() { continue }
+        let key = entry[0..eq]
+        if is_s3_secret_env_key(key, case_insensitive) { continue }
+        out.push(entry.clone())
+    }
+    move out
+}
+
+/// Builds a sanitized child environment for `curl`, omitting ambient S3 credentials.
+pub fn sanitized_curl_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        entries.push("$k=$v")
+    }
+    filter_curl_env(entries, std.os.target() is .Windows)
+}
+
+priv fn http_status_diagnostic(code: u16) -> str {
+    "S3 upload rejected with HTTP $code"
+}
+
+priv fn parse_curl_response(stdout: str, public_url: str) -> Result<UploadResult, UploadError> {
+    let trimmed = stdout.trim()
+    let split_pos: u64 = 0
+    let found = false
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '\n' {
+            split_pos = i
+            found = true
+        }
+    }
+    let code_str = if found { trimmed[split_pos + 1..trimmed.len()].trim() } else { trimmed }
+    let code = std.num.parse_u64(code_str) ?? return .Err(.InvalidResponse { detail: "missing HTTP status code" })
+    if code < 100 || code > 599 {
+        return .Err(.InvalidResponse { detail: "invalid HTTP status code '$code_str'" })
+    }
+    if code >= 200 && code <= 299 {
+        .Ok(UploadResult { public_url: public_url.clone(), status_code: code.to_u16() })
+    } else {
+        // Never echo raw HTTP response bodies (XML/JSON may contain credentials or tokens).
+        let status = code.to_u16()
+        .Err(.HttpStatus { code: status, body: http_status_diagnostic(status) })
+    }
+}
+
+priv fn run_curl_upload_with_env(signed: SignedPut, file_path: str, curl_env: Vec<str>) -> Result<UploadResult, UploadError> needs { std.sys.Process } {
+    let cfg = build_curl_config(signed, file_path)?
+    let public_url = signed.destination.public_url.clone()
+    let cmd = std.sys.command(curl_program())
+    cmd.args = curl_args()
+    cmd.env = .Some(filter_curl_env(curl_env, std.os.target() is .Windows))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed to spawn curl ($kind at $path)" })
+    }
+    let write_res: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str(cfg))
+    if write_res is .Err(e) {
+        if !(e.kind is .BrokenPipe) {
+            std.sys.IoChild.abort(move child)
+            return .Err(.Process { detail: "failed to write curl config (${e.kind})" })
+        }
+    }
+    child.close_stdin()
+    let output = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed waiting for curl ($kind at $path)" })
+    }
+    if !(output.status is .Code { code: 0 }) {
+        let detail = match output.status {
+            .Code { code } => "curl exited with status $code",
+            .Signal { number } => "curl terminated by signal $number",
+            _ => "curl exited abnormally",
+        }
+        return .Err(.Process { detail })
+    }
+    parse_curl_response(output.stdout, public_url)
+}
+
+priv fn run_curl_upload(signed: SignedPut, file_path: str) -> Result<UploadResult, UploadError> needs { std.sys.Env, std.sys.Process } {
+    run_curl_upload_with_env(signed, file_path, sanitized_curl_env())
+}
+
+/// Signs and uploads `file_path` to S3 using a pre-snapshotted child environment (safe on worker threads).
+pub fn upload_file_with_env(
+    config: Config,
+    object_name: str,
+    content_type: str,
+    file_path: str,
+    creds: Credentials,
+    amz_date: str,
+    curl_env: Vec<str>,
+) -> Result<UploadResult, UploadError> needs { std.sys.Fs, std.sys.Process } {
+    if file_path.is_empty() || file_path.contains("\r") || file_path.contains("\n") || file_path.contains("\0") {
+        return .Err(.InvalidConfig { detail: "invalid upload file path" })
+    }
+    let payload = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { kind, path } => return .Err(.Io { detail: "failed to read '$path' ($kind)" })
+    }
+    let signed = match sign_put_with_creds(config, object_name, content_type, payload, creds, amz_date) {
+        .Ok(s) => s,
+        .Err(error) => return .Err(.Sign { error }),
+    }
+    run_curl_upload_with_env(signed, file_path, curl_env)
+}
+
+/// Signs and uploads the file at `file_path` to S3 using system `curl` (OS TLS).
+pub fn upload_file(
+    config: Config,
+    object_name: str,
+    content_type: str,
+    file_path: str,
+    creds: Credentials,
+    amz_date: str,
+) -> Result<UploadResult, UploadError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    upload_file_with_env(config, object_name, content_type, file_path, creds, amz_date, sanitized_curl_env())
+}
+
+priv fn temp_upload_path() -> str needs { std.sys.Clock, std.sys.Env } {
+    let base = if std.os.target() is .Windows {
+        std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMP") ?? "."
+    } else {
+        std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    }
+    let stamp = std.sys.Clock.now()
+    let wall = std.time.wall_ns()
+    std.path.join(base, "sharex-s3-$wall-$stamp.tmp")
+}
+
+/// Signs and uploads in-memory bytes via a temporary file cleaned up on every exit path.
+pub fn upload_bytes(
+    config: Config,
+    object_name: str,
+    content_type: str,
+    bytes: [u8],
+    creds: Credentials,
+    amz_date: str,
+) -> Result<UploadResult, UploadError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let signed = match sign_put_with_creds(config, object_name, content_type, bytes, creds, amz_date) {
+        .Ok(s) => s,
+        .Err(error) => return .Err(.Sign { error }),
+    }
+    let tmp_path = temp_upload_path()
+    let owned: Vec<u8> = Vec.with_capacity(bytes.len())
+    owned.push_bytes(bytes)
+    std.sys.Fs.write(tmp_path, owned) catch {
+        std.sys.IoError { kind, path } => return .Err(.Io { detail: "failed to write temp file '$path' ($kind)" })
+    }
+    defer {
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    run_curl_upload(signed, tmp_path)
 }

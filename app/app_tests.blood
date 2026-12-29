@@ -458,7 +458,7 @@ test "history delete removes row once and fails cleanly on repeat" {
     }
 }
 
-test "handle_ui_action persists settings, deletes history row, and reports Stage 3 statuses" {
+test "handle_ui_action persists settings, deletes history row, and requests live capture" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sharex-lite-uiact") catch {
             _ => {
@@ -514,6 +514,8 @@ test "handle_ui_action persists settings, deletes history row, and reports Stage
             settings: move initial_settings,
         }
 
+        defer shutdown_app(move app)
+
         // 1. SaveSettings persists full settings JSON including S3 and canonical hotkeys.
         handle_ui_action(
             mut app,
@@ -568,10 +570,394 @@ test "handle_ui_action persists settings, deletes history row, and reports Stage
         }
         assert(still_exists)
 
-        // 3. Stage 3 placeholders report honest statuses.
+        // 3. Capture actions request a selection before acquiring a desktop surface.
         handle_ui_action(mut app, .ScrollingCapture)
-        assert(app.shell.status_text == "Scrolling capture wiring is scheduled for Stage 3")
+        assert(app.pick is .Some(.Scrolling))
+        app.pick = .None
         handle_ui_action(mut app, .Record)
-        assert(app.shell.status_text == "GIF/MP4 recording wiring is scheduled for Stage 3")
+        assert(app.pick is .Some(.Recording { format: .Mp4 }))
+    }
+}
+
+test "desktop shortcut IDs and tray commands route to shell capture actions" {
+    assert shortcut_msg("region-capture") is .Some(.TriggerRegionCapture)
+    assert shortcut_msg("scrolling-capture") is .Some(.TriggerScrollingCapture)
+    assert shortcut_msg("video-recording") is .Some(.ToggleRecording)
+    assert shortcut_msg("unknown").is_none()
+    assert native_shortcut_msg(3) is .Some(.ToggleRecording)
+    assert native_shortcut_msg(0).is_none()
+    assert tray_shell_msg(1, false) is .Some(.TriggerRegionCapture)
+    assert tray_shell_msg(2, false) is .Some(.TriggerScrollingCapture)
+    assert tray_shell_msg(3, false) is .Some(.ToggleRecording)
+    assert tray_shell_msg(3, true).is_none()
+    assert tray_shell_msg(4, true) is .Some(.ToggleRecording)
+    assert tray_shell_msg(4, false).is_none()
+    assert tray_shell_msg(99, false).is_none()
+}
+
+test "desktop selection maps mixed-density capture coordinates to one monitor" {
+    let shots: Vec<ui.DisplayShot> = [
+        ui.DisplayShot {
+            name: "Left", origin_x: -100, origin_y: 0, width_pt: 100.0, height_pt: 100.0,
+            scale: 1.0, pixel_w: 100, pixel_h: 100, rgba: []
+        },
+        ui.DisplayShot {
+            name: "Right", origin_x: 0, origin_y: 0, width_pt: 100.0, height_pt: 100.0,
+            scale: 2.0, pixel_w: 200, pixel_h: 200, rgba: []
+        },
+    ]
+    let left = screen_area(shots, region_select.Bounds { left: -180, top: 20, right: -60, bottom: 180 })
+    assert left == .Some(ScreenArea { x: -90, y: 10, w: 60, h: 80, pixel_x: 10, pixel_y: 10, pixel_w: 60, pixel_h: 80, index: 0 })
+    let right = screen_area(shots, region_select.Bounds { left: 10, top: 20, right: 150, bottom: 180 })
+    assert right == .Some(ScreenArea { x: 5, y: 10, w: 70, h: 80, pixel_x: 10, pixel_y: 20, pixel_w: 140, pixel_h: 160, index: 1 })
+    assert screen_area(shots, region_select.Bounds { left: -2, top: 0, right: 2, bottom: 10 }).is_none()
+}
+
+test "desktop recording plan uses platform geometry and the AVFoundation input number" {
+    let area = ScreenArea { x: 1100, y: 50, w: 200, h: 100, pixel_x: 200, pixel_y: 100, pixel_w: 400, pixel_h: 200, index: 1 }
+    let wayland = recording_config(area, .Mp4, "capture.mp4", .Wayland, "", 0)
+    assert wayland.area.x == 1100 && wayland.area.width == 200
+    let mac = recording_config(area, .Mp4, "capture.mp4", .MacOS, "", 3)
+    assert mac.area.x == 200 && mac.area.width == 400 && mac.screen == 3
+    assert mac.encoder is .VideoToolbox
+    let devices = "[AVFoundation indev @ 0x1] [0] Built-in camera\n[AVFoundation indev @ 0x1] [3] Capture screen 1\n"
+    assert mac_video_index(devices, 1) == .Some(3)
+    assert mac_video_index(devices, 2).is_none()
+}
+
+test "desktop scrolling capture stitches callback frames and reports input failures" {
+    let count: u64 = 0
+    let grabs: u64 = 0
+    let result = capture_scroll(scrolling.ScrollConfig { max_frames: 3 },
+        { => {
+            let offset = if grabs == 0 { 0u8 } else { 1u8 }
+            grabs += 1
+            let pixels: Vec<u8> = [offset, 0, 0, 255, offset + 1, 0, 0, 255]
+            .Ok(scrolling.Frame { width: 1, height: 2, pixels: move pixels })
+        } },
+        { notches => {
+            assert notches == 3
+            count += 1
+            .Ok(())
+        } })
+    let .Ok(frame) = result else {
+        assert false
+        return
+    }
+    assert frame.width == 1 && frame.height == 3 && frame.pixels[8] == 2
+    assert count == 2
+    let bad = capture_scroll(scrolling.ScrollConfig {},
+        { => .Ok(scrolling.Frame { width: 1, height: 1, pixels: [0, 0, 0, 255] }) },
+        { _ => .Err("Wheel unavailable") })
+    assert bad is .Err("Wheel unavailable")
+}
+
+priv fn desktop_test_state(directory: str) -> AppState {
+    let config = settings.Settings { save_folder: directory.clone(), copy_image_to_clipboard: false, copy_url_to_clipboard: false }
+    let shell_config = build_shell_config(config, [])
+    AppState {
+        shell: ui_shell.new_state(move shell_config), settings: move config,
+        config_path: std.path.join(directory, "settings.json"), db_path: std.path.join(directory, "history.db")
+    }
+}
+
+test "desktop upload persists the URL and redacts failed response bodies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-upload-result")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = desktop_test_state(tmp.path())
+        defer shutdown_app(move app)
+        history.init(app.db_path)?
+        let path = tmp.join("capture.png")?
+        let id = history.add(app.db_path, history.NewEntry {
+            created_at: 1, kind: .Region, file_path: path.clone(), width: 1, height: 1, byte_size: 4, remote_url: ""
+        })?
+        ui_shell.prepend_item(mut app.shell, ui_shell.HistoryItem {
+            id, title: "capture.png", kind_label: "Region", timestamp_label: "now",
+            file_path: path.clone(), dimensions_label: "1x1", remote_url: ""
+        })
+        let failed = apply_upload_result(mut app, id, .Err(.HttpStatus { code: 403, body: "sensitive response detail" }))
+        assert failed == .Err("Upload failed: S3 returned HTTP 403. Check the bucket, region and write permissions")
+        let url = "https://example.test/capture.png"
+        let updated = apply_upload_result(mut app, id, .Ok(s3.UploadResult { public_url: url.clone(), status_code: 200 }))
+        assert updated == .Ok(url.clone())
+        let rows = history.list(app.db_path, 10)?
+        assert rows.len() == 1 && rows[0].remote_url == url
+        assert app.shell.config.items[0].remote_url == url
+        handle_ui_action(mut app, .UploadSelected { id, path })
+        assert app.shell.status_text.contains("set the S3 bucket and region")
+        handle_ui_action(mut app, .OpenFile { path: "" })
+        assert app.shell.status_text == "Open file failed: path is empty"
+        handle_ui_action(mut app, .ToggleTheme { dark: false })
+        assert app.shell.theme is .Light
+    }
+}
+
+test "desktop starts stops and cancels a recording and adds only finished output to history" {
+    provide { std.sys.Host } {
+        let command = std.sys.command("ffmpeg")
+        std.sys.arg(mut command, "-version")
+        let available: Option<std.sys.Output> = try std.sys.Process.run(command)
+        if available.is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("sxl-desktop-record")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = desktop_test_state(tmp.path())
+        defer shutdown_app(move app)
+        let path = tmp.join("finished.mp4")?
+        let plan = recording.Plan {
+            capture: recording.Command {
+                args: ["-n", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-t", "0.4", "-pix_fmt", "yuv420p", "-c:v", "libx264", path.clone()]
+            },
+            after_stop: [], temporary: [], output_path: path.clone()
+        }
+        start_recording_plan(mut app, plan, .Mp4, 160, 120)
+        assert app.shell.is_recording && app.recording.is_some()
+        handle_ui_action(mut app, .StopRecording)
+        assert !app.shell.is_recording && app.recording.is_none()
+        let rows = history.list(app.db_path, 10)?
+        assert rows.len() == 1 && rows[0].file_path == path && rows[0].byte_size > 0
+        let partial = tmp.join("partial.mp4")?
+        let plan = recording.Plan {
+            capture: recording.Command {
+                args: ["-n", "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-pix_fmt", "yuv420p", "-c:v", "libx264", partial.clone()]
+            },
+            after_stop: [], temporary: [], output_path: partial.clone()
+        }
+        start_recording_plan(mut app, plan, .Mp4, 160, 120)
+        assert app.shell.is_recording
+        handle_ui_action(mut app, .CancelRecording)
+        assert !app.shell.is_recording && app.recording.is_none()
+        assert !std.sys.Fs.exists(partial)?
+        assert history.count(app.db_path)? == 1
+    }
+}
+
+test "failed SaveSettings keeps runtime settings intact and leaves UI dirty with error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-save-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad_dir = tmp.join("config-is-dir")?
+        std.sys.Fs.make_dir_all(bad_dir)?
+        let initial = settings.Settings {
+            save_folder: tmp.path().clone(),
+            copy_image_to_clipboard: true,
+            copy_url_to_clipboard: false,
+        }
+        let shell_cfg = build_shell_config(initial, [])
+        let app = AppState {
+            shell: ui_shell.new_state(move shell_cfg),
+            config_path: bad_dir,
+            db_path: tmp.join("history.db")?,
+            settings: move initial,
+        }
+        defer shutdown_app(move app)
+
+        // Simulate ui_shell.SaveSettings mutating shell before handle_ui_action persists to disk.
+        let _ = ui_shell.update_state(mut app.shell, .SetS3Bucket { value: "unsaved-bucket" })
+        let _ = ui_shell.update_state(mut app.shell, .ToggleS3Enabled)
+        let action = ui_shell.update_state(mut app.shell, .SaveSettings)
+        handle_ui_action(mut app, move action)
+
+        assert !app.settings.s3.enabled
+        assert app.settings.s3.bucket == ""
+        assert !app.shell.config.s3_enabled
+        assert app.shell.config.s3_bucket == ""
+        assert app.shell.draft.s3_enabled
+        assert app.shell.draft.s3_bucket == "unsaved-bucket"
+        assert ui_shell.is_settings_dirty(app.shell)
+        assert app.shell.settings_error.starts_with("Save failed:")
+        assert app.shell.status_text.starts_with("Save failed:")
+    }
+}
+
+test "async upload offload enqueues off-thread and applies completion and error via poll" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-async-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = desktop_test_state(tmp.path())
+        app.settings.s3.enabled = true
+        app.settings.s3.bucket = "test-bucket"
+        app.settings.s3.r#region = "us-east-1"
+
+        let upload_req = std.sync.Channel.unbounded<UploadJob>()
+        let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+        let stop_req = std.sync.Channel.unbounded<StopRecordingJob>()
+        let stop_res = std.sync.Channel.unbounded<StopRecordingCompletion>()
+        let upload_done_tx = upload_res.sink()
+        let stop_done_tx = stop_res.sink()
+        attach_bg_workers(mut app, BgWorkers {
+            upload_tx: upload_req.sink(),
+            upload_rx: move upload_res,
+            stop_tx: stop_req.sink(),
+            stop_rx: move stop_res,
+        })
+        defer {
+            std.sync.Sink.release(move upload_done_tx)
+            std.sync.Sink.release(move stop_done_tx)
+            std.sync.Channel.release(move upload_req)
+            std.sync.Channel.close_drain(move stop_req) { move job =>
+                let _ = recording.cancel(move job.session)
+            }
+        }
+        defer shutdown_app(move app)
+
+        history.init(app.db_path)?
+        let path = tmp.join("shot.png")?
+        let id = history.add(app.db_path, history.NewEntry {
+            created_at: 10, kind: .Region, file_path: path.clone(), width: 10, height: 10, byte_size: 4, remote_url: ""
+        })?
+        ui_shell.prepend_item(mut app.shell, ui_shell.HistoryItem {
+            id, title: "shot.png", kind_label: "Region", timestamp_label: "now",
+            file_path: path.clone(), dimensions_label: "10x10", remote_url: ""
+        })
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "AKIAEXAMPLEKEY")
+            std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "secret-example-key")
+            request_upload_capture(mut app, id, path, "Saved shot.png")
+        }
+        assert app.active_uploads == 1
+        assert app.shell.status_text == "Saved shot.png. Uploading to S3..."
+        let queued = upload_req.try_recv()
+        assert queued is .Ok(UploadJob { id: jid, .. }) && jid == id
+
+        // Deliver a failed completion and verify redaction and active counter decrement.
+        let _ = upload_done_tx.try_send(UploadCompletion {
+            id,
+            result: .Err(.HttpStatus { code: 403, body: "should-not-leak" }),
+            note_prefix: "Saved shot.png",
+        })
+        let err_poll = poll_background_jobs(mut app)
+        assert err_poll.changed
+        assert app.active_uploads == 0
+        assert app.shell.status_text.contains("HTTP 403")
+        assert !app.shell.status_text.contains("should-not-leak")
+
+        // Enqueue again and deliver a successful completion.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "AKIAEXAMPLEKEY")
+            std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "secret-example-key")
+            request_upload_capture(mut app, id, path, "")
+        }
+        let _ = upload_req.try_recv()
+        assert app.active_uploads == 1
+        assert app.shell.status_text == "Uploading to S3..."
+        let url = "https://cdn.example.invalid/shot.png"
+        let _ = upload_done_tx.try_send(UploadCompletion {
+            id,
+            result: .Ok(s3.UploadResult { public_url: url.clone(), status_code: 200 }),
+            note_prefix: "",
+        })
+        let ok_poll = poll_background_jobs(mut app)
+        assert ok_poll.changed
+        assert ok_poll.notifications.len() == 1
+        assert app.active_uploads == 0
+        assert app.shell.status_text == "Uploaded to S3"
+        assert app.shell.config.items[0].remote_url == url
+        let rows = history.list(app.db_path, 5)?
+        assert rows.len() == 1 && rows[0].remote_url == url
+    }
+}
+
+test "async stop recording runs off UI thread, guards double-stop, and uses published sibling path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let command = std.sys.command("ffmpeg")
+        std.sys.arg(mut command, "-version")
+        let available: Option<std.sys.Output> = try std.sys.Process.run(command)
+        if available.is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("sxl-async-rec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        scope {
+            let upload_req = std.sync.Channel.unbounded<UploadJob>()
+            let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+            let stop_req = std.sync.Channel.unbounded<StopRecordingJob>()
+            let stop_res = std.sync.Channel.unbounded<StopRecordingCompletion>()
+            let upload_done_tx = upload_res.sink()
+            let stop_done_tx = stop_res.sink()
+            defer {
+                std.sync.Sink.release(move upload_done_tx)
+                std.sync.Sink.release(move stop_done_tx)
+                std.sync.Channel.release(move upload_req)
+                std.sync.Channel.close_drain(move stop_req) { move job =>
+                    let _ = recording.cancel(move job.session)
+                }
+            }
+
+            let upload_task = fork { run_upload_worker(upload_req, upload_done_tx) }
+            let stop_task = fork { run_stop_recording_worker(stop_req, stop_done_tx) }
+            defer {
+                std.tasks.Task.join_ok(move upload_task)
+                std.tasks.Task.join_ok(move stop_task)
+            }
+
+            let app = desktop_test_state(tmp.path())
+            attach_bg_workers(mut app, BgWorkers {
+                upload_tx: upload_req.sink(),
+                upload_rx: move upload_res,
+                stop_tx: stop_req.sink(),
+                stop_rx: move stop_res,
+            })
+            defer shutdown_app(move app)
+
+            // Pre-create target file so recording.stop() must publish to a non-colliding sibling.
+            let target_path = tmp.join("clip.mp4")?
+            std.sys.write_text(target_path, "keep-existing-user-file")?
+
+            let plan = recording.Plan {
+                capture: recording.Command {
+                    args: ["-n", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-t", "0.4", "-pix_fmt", "yuv420p", "-c:v", "libx264", target_path.clone()]
+                },
+                after_stop: [], temporary: [], output_path: target_path.clone()
+            }
+            start_recording_plan(mut app, plan, .Mp4, 160, 120)
+            assert app.shell.is_recording && app.recording.is_some()
+
+            // StopRecording offloads immediately without blocking and guards double-stop.
+            handle_ui_action(mut app, .StopRecording)
+            assert app.stopping_recording
+            assert app.recording.is_none()
+            assert !app.shell.is_recording
+            assert app.shell.status_text == "Finalizing recording..."
+            handle_ui_action(mut app, .StopRecording)
+            request_pick(mut app, .Region)
+            assert app.pick.is_none()
+
+            // Wait directly on the completion channel (zero sleeps) then exercise poll_background_jobs.
+            let waited = if app.bg is .Some(bg) {
+                match bg.stop_rx.recv_timeout(10_000_000_000) {
+                    .Ok(done) => {
+                        let _ = stop_done_tx.try_send(move done)
+                        true
+                    }
+                    .Err(_) => false
+                }
+            } else {
+                false
+            }
+            assert waited
+            let polled = poll_background_jobs(mut app)
+            assert polled.changed
+            assert !app.stopping_recording
+            assert std.sys.Fs.read_text(target_path)? == "keep-existing-user-file"
+            let rows = history.list(app.db_path, 10)?
+            assert rows.len() == 1
+            assert rows[0].file_path != target_path
+            assert rows[0].file_path.ends_with(".mp4")
+            assert rows[0].byte_size > 0
+            assert app.shell.status_text.contains(file_basename(rows[0].file_path))
+
+            // Failed stop completion resets stopping_recording and sets clear error status.
+            app.stopping_recording = true
+            let failed_out = complete_stop_recording(mut app, StopRecordingCompletion {
+                format: .Mp4,
+                width: 160,
+                height: 120,
+                result: .Err(.Process { detail: "timeout" }),
+            })
+            assert failed_out.is_none()
+            assert !app.stopping_recording
+            assert app.shell.status_text.contains("Recording did not finish")
+        }
     }
 }

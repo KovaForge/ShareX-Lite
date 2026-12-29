@@ -1,0 +1,621 @@
+namespace sharex_lite
+
+@derive(Copy, std.Eq)
+pub enum CaptureTask { Region, Scrolling, Recording { format: recording.Format } }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ScreenArea {
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+    pub pixel_x: u32
+    pub pixel_y: u32
+    pub pixel_w: u32
+    pub pixel_h: u32
+    pub index: u32
+}
+
+pub struct LiveRecording {
+    pub session: recording.ActiveSession
+    pub format: recording.Format
+    pub width: u64
+    pub height: u64
+    pub started_ns: u64
+}
+
+pub struct UploadJob {
+    pub id: i64
+    pub config: s3.Config
+    pub filename: str
+    pub mime: str
+    pub path: str
+    pub creds: s3.Credentials
+    pub amz_date: str
+    pub curl_env: Vec<str>
+    pub note_prefix: str
+}
+
+pub struct UploadCompletion {
+    pub id: i64
+    pub result: Result<s3.UploadResult, s3.UploadError>
+    pub note_prefix: str
+}
+
+pub struct StopRecordingJob {
+    pub session: recording.ActiveSession
+    pub format: recording.Format
+    pub width: u64
+    pub height: u64
+}
+
+pub struct StopRecordingCompletion {
+    pub format: recording.Format
+    pub width: u64
+    pub height: u64
+    pub result: Result<recording.RecordingOutput, recording.RecError>
+}
+
+pub struct BgWorkers {
+    pub upload_tx: std.sync.Sink<UploadJob>
+    pub upload_rx: std.sync.Channel<UploadCompletion>
+    pub stop_tx: std.sync.Sink<StopRecordingJob>
+    pub stop_rx: std.sync.Channel<StopRecordingCompletion>
+}
+
+pub struct PollOutcome {
+    pub changed: bool
+    pub notifications: Vec<str>
+}
+
+pub fn run_upload_worker(
+    req: std.sync.Channel<UploadJob>,
+    done: std.sync.Sink<UploadCompletion>,
+) needs { std.sys.Fs, std.sys.Process } {
+    while true {
+        let job = req.recv() catch {
+            std.sync.ChannelClosed => break
+        }
+        let UploadJob { id, config, filename, mime, path, creds, amz_date, curl_env, note_prefix } = move job
+        let result = s3.upload_file_with_env(config, filename, mime, path, creds, amz_date, curl_env)
+        let sent = done.send(UploadCompletion { id, result: move result, note_prefix: move note_prefix })
+        if sent.is_err() { break }
+    }
+}
+
+pub fn run_stop_recording_worker(
+    req: std.sync.Channel<StopRecordingJob>,
+    done: std.sync.Sink<StopRecordingCompletion>,
+) needs { std.sys.Fs, std.sys.Process } {
+    while true {
+        let job = req.recv() catch {
+            std.sync.ChannelClosed => break
+        }
+        let StopRecordingJob { session, format, width, height } = move job
+        let result = recording.stop(move session)
+        let sent = done.send(StopRecordingCompletion { format, width, height, result: move result })
+        if sent.is_err() { break }
+    }
+}
+
+pub fn request_pick(mut app: AppState, task: CaptureTask) {
+    if app.recording.is_some() || app.stopping_recording || app.pick.is_some() {
+        ui_shell.set_status(mut app.shell, "Finish the active capture first")
+    } else {
+        app.pick = .Some(task)
+        ui_shell.set_status(mut app.shell, "Select a region, then press Enter")
+    }
+}
+
+pub fn recording_format(format: str) -> recording.Format {
+    if format == "gif" { .Gif } else { .Mp4 }
+}
+
+// The overlay uses the highest backing scale across all displays. Native
+// scrolling takes desktop points. Capture tools use either points or pixels.
+pub fn screen_area(shots: [ui.DisplayShot], area: region_select.Bounds) -> Option<ScreenArea> {
+    let scale = 1.0
+    for shot in shots { scale = std.num.max(scale, shot.scale) }
+    for i in 0..shots.len {
+        let shot = shots[i]
+        let ox = shot.origin_x.to_f64()
+        let oy = shot.origin_y.to_f64()
+        let left = (ox * scale).round().to_i64()
+        let top = (oy * scale).round().to_i64()
+        let right = ((ox + shot.width_pt) * scale).round().to_i64()
+        let bottom = ((oy + shot.height_pt) * scale).round().to_i64()
+        if area.left < left || area.top < top || area.right > right || area.bottom > bottom ||
+            right <= left || bottom <= top || area.width() <= 0 || area.height() <= 0 { continue }
+        let dx = (area.left - left).to_f64() / (right - left).to_f64()
+        let dy = (area.top - top).to_f64() / (bottom - top).to_f64()
+        let ex = (area.right - left).to_f64() / (right - left).to_f64()
+        let ey = (area.bottom - top).to_f64() / (bottom - top).to_f64()
+        let x = (dx * shot.width_pt).floor().to_i32()
+        let y = (dy * shot.height_pt).floor().to_i32()
+        let px = (dx * shot.pixel_w.to_f64()).round().to_u32()
+        let py = (dy * shot.pixel_h.to_f64()).round().to_u32()
+        return .Some(ScreenArea {
+            x: shot.origin_x + x, y: shot.origin_y + y,
+            w: (ex * shot.width_pt).ceil().to_u32() - x.to_u32(),
+            h: (ey * shot.height_pt).ceil().to_u32() - y.to_u32(),
+            pixel_x: px, pixel_y: py,
+            pixel_w: (ex * shot.pixel_w.to_f64()).round().to_u32() - px,
+            pixel_h: (ey * shot.pixel_h.to_f64()).round().to_u32() - py,
+            index: i.to_u32(),
+        })
+    }
+    .None
+}
+
+pub fn screen_failure(read: ui.ScreenRead) -> str {
+    match read {
+        .Cancelled => "Screen access cancelled"
+        .Denied => "Screen access denied. Check your desktop permissions"
+        .Unsupported => "Screen capture is unavailable on this desktop"
+        .Unavailable { reason } => "Screen capture failed: $reason"
+        .Ok { .. } => "No display image was returned"
+    }
+}
+
+pub fn copy_text_note(value: str, success: str) -> str needs { std.sys.Env, std.sys.Process } {
+    clipboard.copy_text(value) catch {
+        e => return "Clipboard failed: ${clipboard.Error.message(e)}"
+    }
+    success.clone()
+}
+
+priv fn upload_error(err: s3.UploadError) -> str {
+    match err {
+        .HttpStatus { code, .. } => "S3 returned HTTP $code. Check the bucket, region and write permissions"
+        .Sign { .. } | .InvalidConfig { .. } => "Check the S3 settings and signing credentials"
+        .Io { .. } => "Could not read the capture or start curl"
+        .Process { .. } | .InvalidResponse { .. } => "Check curl, the HTTPS endpoint and your network"
+    }
+}
+
+pub fn apply_upload_result(mut app: AppState, id: i64, result: Result<s3.UploadResult, s3.UploadError>) -> Result<str, str>
+    needs { std.sys.Fs } {
+    let .Ok(uploaded) = result else {
+        if result is .Err(err) { return .Err("Upload failed: ${upload_error(err)}") }
+        return .Err("Upload failed")
+    }
+    let updated = history.update_remote_url(app.db_path, id, uploaded.public_url) catch {
+        _ => return .Err("Uploaded to S3, but SQLite could not save the URL")
+    }
+    if !updated { return .Err("Uploaded to S3, but the history entry is missing") }
+    let _ = ui_shell.set_item_remote_url(mut app.shell, id, uploaded.public_url)
+    .Ok(uploaded.public_url.clone())
+}
+
+priv fn prepare_upload_job(app: AppState, id: i64, path: str, note_prefix: str) -> Result<UploadJob, str>
+    needs { std.sys.Clock, std.sys.Env } {
+    if app.settings.s3.bucket.is_empty() || app.settings.s3.r#region.is_empty() {
+        return .Err("Upload failed: set the S3 bucket and region in Settings")
+    }
+    let .Ok(creds) = s3.credentials_from_env() else {
+        return .Err("Upload failed: set SHAREX_S3_ACCESS_KEY_ID and SHAREX_S3_SECRET_ACCESS_KEY")
+    }
+    let mime = if path.ends_with(".mp4") { "video/mp4" }
+        else if path.ends_with(".gif") { "image/gif" }
+        else { "image/png" }
+    let s = app.settings.s3
+    let config = s3.Config {
+        bucket: s.bucket.clone(), aws_region: s.r#region.clone(), endpoint: s.endpoint.clone(),
+        path_style: s.path_style, prefix: s.object_prefix.clone(), public_domain: s.custom_domain.clone()
+    }
+    .Ok(UploadJob {
+        id,
+        config: move config,
+        filename: file_basename(path),
+        mime,
+        path: path.clone(),
+        creds: move creds,
+        amz_date: s3.now_amz_date(),
+        curl_env: s3.sanitized_curl_env(),
+        note_prefix: note_prefix.clone(),
+    })
+}
+
+pub fn complete_upload(mut app: AppState, move done: UploadCompletion) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let summary = match apply_upload_result(mut app, done.id, done.result) {
+        .Ok(url) => if app.settings.copy_url_to_clipboard {
+            "Uploaded to S3. ${copy_text_note(url, "Copied URL to clipboard")}"
+        } else { "Uploaded to S3" }
+        .Err(message) => message
+    }
+    let full = if done.note_prefix.is_empty() { summary.clone() } else { "${done.note_prefix}. $summary" }
+    ui_shell.set_status(mut app.shell, full)
+    summary
+}
+
+pub fn request_upload_capture(mut app: AppState, id: i64, path: str, note_prefix: str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let job = match prepare_upload_job(app, id, path, note_prefix) {
+        .Ok(j) => j
+        .Err(message) => {
+            let full = if note_prefix.is_empty() { message } else { "$note_prefix. $message" }
+            ui_shell.set_status(mut app.shell, full)
+            return
+        }
+    }
+    if app.bg is .Some(bg) {
+        match bg.upload_tx.try_send(move job) {
+            .Ok(()) => {
+                app.active_uploads += 1
+                let pending = if note_prefix.is_empty() { "Uploading to S3..." } else { "$note_prefix. Uploading to S3..." }
+                ui_shell.set_status(mut app.shell, pending)
+                return
+            }
+            .Err(_) => {
+                let err = if note_prefix.is_empty() {
+                    "Upload failed: background worker is unavailable"
+                } else {
+                    "$note_prefix. Upload failed: background worker is unavailable"
+                }
+                ui_shell.set_status(mut app.shell, err)
+                return
+            }
+        }
+    }
+    let UploadJob { id: jid, config, filename, mime, path: jpath, creds, amz_date, curl_env, note_prefix: jprefix } = move job
+    let result = s3.upload_file_with_env(config, filename, mime, jpath, creds, amz_date, curl_env)
+    let _ = complete_upload(mut app, UploadCompletion { id: jid, result: move result, note_prefix: move jprefix })
+}
+
+pub fn upload_capture(mut app: AppState, id: i64, path: str) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let job = match prepare_upload_job(app, id, path, "") {
+        .Ok(j) => j
+        .Err(message) => return message
+    }
+    let UploadJob { id: jid, config, filename, mime, path: jpath, creds, amz_date, curl_env, note_prefix } = move job
+    let result = s3.upload_file_with_env(config, filename, mime, jpath, creds, amz_date, curl_env)
+    complete_upload(mut app, UploadCompletion { id: jid, result: move result, note_prefix: move note_prefix })
+}
+
+priv fn record_artifact(mut app: AppState, kind: history.CaptureKind, path: str, width: u64, height: u64, bytes: u64) -> Option<i64>
+    needs { std.sys.Clock, std.sys.Fs } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let entry = history.NewEntry {
+        created_at: now_secs, kind, file_path: path.clone(), width, height, byte_size: bytes, remote_url: ""
+    }
+    let id = try {
+        history.init(app.db_path)?
+        history.add(app.db_path, entry)?
+    } catch {
+        e => {
+            ui_shell.set_status(mut app.shell, "Saved ${file_basename(path)}. History failed: ${history.Error.message(e)}")
+            return .None
+        }
+    }
+    ui_shell.prepend_item(mut app.shell, ui_shell.HistoryItem {
+        id, title: file_basename(path), kind_label: kind_display(kind),
+        timestamp_label: format_timestamp_utc(now_secs), file_path: path.clone(),
+        dimensions_label: "${width}x${height}", remote_url: ""
+    })
+    .Some(id)
+}
+
+priv fn capture_stem(app: AppState, ext: str) -> str needs { std.sys.Clock } {
+    let name = storage.format_filename(app.settings.filename_pattern, storage.now_timestamp(), "ShareX-Lite", ext)
+    let suffix = ".$ext"
+    if name.ends_with(suffix) { name[0..(name.len() - suffix.len())].clone() } else { move name }
+}
+
+pub fn save_screen(mut app: AppState, rgba: annotations.ImageBuffer, kind: history.CaptureKind, output: overlay.Output)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host, ui.NotifyHost } {
+    let png = capture.encode_rgba_png(rgba.width, rgba.height, rgba.pixels) catch {
+        e => {
+            ui_shell.set_status(mut app.shell, "PNG encoding failed: ${capture.Error.message(e)}")
+            return
+        }
+    }
+    let stem = capture_stem(app, "png")
+    let path = storage.save_bytes_atomic(app.settings.save_folder, stem, "png", png.png_bytes) catch {
+        e => {
+            ui_shell.set_status(mut app.shell, "Save failed: ${storage.Error.message(e)}")
+            return
+        }
+    }
+    let file = file_basename(path)
+    let note = "Saved $file"
+    if output is .Copy || app.settings.copy_image_to_clipboard {
+        let copy_result: Result<(), ui.desktop.Error> = try ui.desktop.clipboard_write_png(png.png_bytes)
+        if copy_result.is_ok() {
+            note.push(". Image copied")
+        } else {
+            clipboard.copy_png_file(path) catch {
+                e => note.push(". Clipboard failed: ${clipboard.Error.message(e)}")
+            }
+        }
+    }
+    ui_shell.set_status(mut app.shell, note)
+    if record_artifact(mut app, kind, path, png.width, png.height, png.png_bytes.len()) is .Some(id) &&
+        app.settings.s3.enabled {
+        request_upload_capture(mut app, id, path, note)
+    }
+    if std.os.target() is .Linux {
+        let _ = ui.notify_desktop("ShareX-Lite", "Capture saved", file)
+    } else {
+        let notice: Result<(), ui.desktop.Error> = try ui.desktop.notify(ui.desktop.Notification {
+            title: "Capture saved", body: file
+        })
+        if notice.is_err() {
+            let status = app.shell.status_text.clone()
+            ui_shell.set_status(mut app.shell, "$status. Desktop notification failed")
+        }
+    }
+}
+
+pub fn grab_scroll_frame(area: ScreenArea) -> Result<scrolling.Frame, str> needs { ui.ScreenHost } {
+    let read = ui.read_screen_area(area.x, area.y, area.w, area.h)
+    match move read {
+        .Ok { displays } => {
+            let shot = displays.pop() ?? return .Err("No frame was captured")
+            .Ok(scrolling.Frame { width: shot.pixel_w.to_u64(), height: shot.pixel_h.to_u64(), pixels: move shot.rgba })
+        }
+        other => .Err(screen_failure(other))
+    }
+}
+
+pub fn capture_scroll(
+    config: scrolling.ScrollConfig,
+    grab: || -> Result<scrolling.Frame, str>,
+    scroll: |i32| -> Result<(), str>
+) -> Result<annotations.ImageBuffer, str> {
+    match scrolling.capture_loop(config, grab, scroll) {
+        .Ok(frame) => .Ok(annotations.ImageBuffer { width: frame.width, height: frame.height, pixels: move frame.pixels })
+        .Err(.GrabFailed { detail }) | .Err(.ScrollFailed { detail }) => .Err(detail.clone())
+        .Err(.Stitch { error: .NoOverlap }) => .Err("Frames did not overlap. Select a taller scrollable area")
+        .Err(_) => .Err("Frames could not be stitched")
+    }
+}
+
+pub fn scroll_region(area: ScreenArea) -> Result<annotations.ImageBuffer, str>
+    needs { ui.ScreenHost, ui.InputHost, std.sys.Clock } {
+    match ui.input_open() {
+        .Ok => {}
+        .Unsupported => return .Err("Scroll injection is unavailable on this desktop")
+        .Unavailable { reason } => return .Err("Scroll injection failed: $reason")
+    }
+    defer ui.input_close()
+    if !ui.input_move(area.x.to_f64() + area.w.to_f64() / 2.0, area.y.to_f64() + area.h.to_f64() / 2.0) {
+        return .Err("Could not move the pointer into the scrollable area")
+    }
+    capture_scroll(scrolling.ScrollConfig { stitch: scrolling.Options { min_overlap: 8 } },
+        { => grab_scroll_frame(area) },
+        { notches => {
+            if !ui.input_wheel(notches) { return .Err("Desktop refused the scroll gesture") }
+            std.sys.Clock.sleep(std.time.millis(240))
+            .Ok(())
+        } })
+}
+
+pub fn recording_config(area: ScreenArea, format: recording.Format, output: str, target: recording.Target,
+    display: str, mac_source: u64) -> recording.Config {
+    let r = match target {
+        .Wayland => recording.Region { x: area.x.to_i64(), y: area.y.to_i64(), width: area.w.to_i64(), height: area.h.to_i64() }
+        .MacOS | .DesktopDuplication => recording.Region {
+            x: area.pixel_x.to_i64(), y: area.pixel_y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
+        }
+        _ => recording.Region {
+            x: area.x.to_i64(), y: area.y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
+        }
+    }
+    recording.Config {
+        target, area: r, output: output.clone(), format, display: display.clone(),
+        screen: if target is .MacOS { mac_source } else { area.index.to_u64() },
+        encoder: if target is .MacOS && format is .Mp4 { .VideoToolbox } else { .Software }
+    }
+}
+
+pub fn start_recording_plan(mut app: AppState, plan: recording.Plan, format: recording.Format, width: u64, height: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if app.stopping_recording {
+        ui_shell.set_status(mut app.shell, "Finish finalizing the previous recording first")
+        return
+    }
+    let old = move app.recording
+    if move old is .Some(active) {
+        app.recording = .Some(move active)
+        return
+    }
+    match move recording.start(plan) {
+        .Ok(session) => {
+            app.recording = .Some(LiveRecording { session: move session, format, width, height, started_ns: std.sys.Clock.now() })
+            ui_shell.set_recording_state(mut app.shell, true, "0:00")
+            ui_shell.set_status(mut app.shell, "Recording started")
+        }
+        .Err(_) => {
+            app.recording = .None
+            ui_shell.set_status(mut app.shell, "Could not start recording. Check that FFmpeg or wf-recorder is installed")
+        }
+    }
+}
+
+pub fn begin_recording(mut app: AppState, area: ScreenArea, format: recording.Format)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target: recording.Target = match std.os.target() {
+        .MacOs => .MacOS
+        .Windows => .Windows
+        _ => if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() { .Wayland } else { .X11 }
+    }
+    let ext = if format is .Gif { "gif" } else { "mp4" }
+    let stem = capture_stem(app, ext)
+    std.sys.Fs.make_dir_all(app.settings.save_folder) catch {
+        std.sys.IoError { kind, .. } => {
+            ui_shell.set_status(mut app.shell, "Could not create the recording folder: $kind")
+            return
+        }
+    }
+    let path = storage.unique_path(app.settings.save_folder, stem, ext) catch {
+        e => {
+            ui_shell.set_status(mut app.shell, "Recording path failed: ${storage.Error.message(e)}")
+            return
+        }
+    }
+    let display = std.sys.Env.var_non_empty("DISPLAY") ?? ":0.0"
+    let source = mac_screen_source(target, area.index)
+    let .Some(screen) = source else {
+        ui_shell.set_status(mut app.shell, "FFmpeg could not find this macOS screen. Check Screen Recording permission")
+        return
+    }
+    let config = recording_config(area, format, path, target, display, screen)
+    let .Ok(plan) = recording.plan(config) else {
+        ui_shell.set_status(mut app.shell, "This selection cannot be recorded. Try a larger area on the primary display")
+        return
+    }
+    let .Ok(even) = recording.even_region(config.area) else { return }
+    start_recording_plan(mut app, plan, format, even.width.to_u64(), even.height.to_u64())
+}
+
+pub fn mac_video_index(stderr: str, index: u32) -> Option<u64> {
+    let needle = "] Capture screen $index"
+    for line in stderr.lines() {
+        if !line.ends_with(needle) { continue }
+        let prefix_end = line.len() - needle.len()
+        let prefix = line[0..prefix_end]
+        let start: u64 = 0
+        for at in 0..prefix.len() { if prefix.byte(at) == '[' { start = at } }
+        let code = std.num.parse_u64(prefix[(start + 1)..prefix.len()]) ?? return .None
+        return .Some(code)
+    }
+    .None
+}
+
+priv fn mac_screen_source(target: recording.Target, index: u32) -> Option<u64> needs { std.sys.Process } {
+    if !(target is .MacOS) { return .Some(0) }
+    let cmd = std.sys.command("ffmpeg")
+    for arg in ["-f", "avfoundation", "-list_devices", "true", "-i", ""] { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return mac_video_index(output.stderr, index)
+        std.sys.IoError { .. } => return .None
+    }
+    mac_video_index(result.stderr, index)
+}
+
+pub fn complete_stop_recording(mut app: AppState, move done: StopRecordingCompletion) -> Option<str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    app.stopping_recording = false
+    ui_shell.set_recording_state(mut app.shell, false, "")
+    let StopRecordingCompletion { format, width, height, result } = move done
+    let kind: history.CaptureKind = if format is .Gif { .VideoGif } else { .VideoMp4 }
+    let .Ok(output) = result else {
+        ui_shell.set_status(mut app.shell, "Recording did not finish. Check the encoder and screen capture permissions")
+        return .None
+    }
+    let file = file_basename(output.path)
+    let note = "Saved $file"
+    if app.settings.copy_image_to_clipboard {
+        note.push(". ${copy_text_note(output.path, "Copied path to clipboard")}")
+    }
+    ui_shell.set_status(mut app.shell, note)
+    if record_artifact(mut app, kind, output.path, width, height, output.byte_size) is .Some(id) &&
+        app.settings.s3.enabled {
+        request_upload_capture(mut app, id, output.path, note)
+    }
+    .Some(file)
+}
+
+pub fn stop_recording(mut app: AppState)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if app.stopping_recording { return }
+    let .Some(active) = move std.mem.take(mut app.recording) else { return }
+    let LiveRecording { session, format, width, height, started_ns: _ } = move active
+    ui_shell.set_recording_state(mut app.shell, false, "")
+    if app.bg is .Some(bg) {
+        app.stopping_recording = true
+        ui_shell.set_status(mut app.shell, "Finalizing recording...")
+        let sent = bg.stop_tx.try_send(StopRecordingJob {
+            session: move session, format, width, height
+        })
+        match move sent {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let StopRecordingJob { session: failed_session, .. } = move item
+                let _ = recording.cancel(move failed_session)
+                app.stopping_recording = false
+                ui_shell.set_status(mut app.shell, "Recording finalize failed: background worker is unavailable")
+            }
+        }
+        return
+    }
+    let result = recording.stop(move session)
+    let _ = complete_stop_recording(mut app, StopRecordingCompletion { format, width, height, result: move result })
+}
+
+pub fn poll_background_jobs(mut app: AppState) -> PollOutcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let changed = false
+    let notifications: Vec<str> = []
+    while true {
+        let next: Option<StopRecordingCompletion> = if app.bg is .Some(bg) {
+            match bg.stop_rx.try_recv() {
+                .Ok(done) => .Some(move done)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        let .Some(done) = move next else { break }
+        changed = true
+        if complete_stop_recording(mut app, move done) is .Some(file) {
+            notifications.push("Recording saved: $file")
+        }
+    }
+    while true {
+        let next: Option<UploadCompletion> = if app.bg is .Some(bg) {
+            match bg.upload_rx.try_recv() {
+                .Ok(done) => .Some(move done)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        let .Some(done) = move next else { break }
+        changed = true
+        if app.active_uploads > 0 { app.active_uploads -= 1 }
+        let note = complete_upload(mut app, move done)
+        if note.starts_with("Uploaded") {
+            notifications.push(note)
+        }
+    }
+    PollOutcome { changed, notifications }
+}
+
+pub fn cancel_recording(mut app: AppState) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(active) = move std.mem.take(mut app.recording) else { return }
+    let LiveRecording { session, .. } = move active
+    let result = recording.cancel(move session)
+    ui_shell.set_recording_state(mut app.shell, false, "")
+    let note = if result.is_ok() { "Recording cancelled" } else { "Recording cancelled, but cleanup failed" }
+    ui_shell.set_status(mut app.shell, note)
+}
+
+priv fn close_bg_workers(move workers: BgWorkers) {
+    let BgWorkers { upload_tx, upload_rx, stop_tx, stop_rx } = move workers
+    std.sync.Sink.release(move upload_tx)
+    std.sync.Sink.release(move stop_tx)
+    std.sync.Channel.close(upload_rx)
+    std.sync.Channel.release(move upload_rx)
+    std.sync.Channel.close(stop_rx)
+    std.sync.Channel.release(move stop_rx)
+}
+
+pub fn attach_bg_workers(mut app: AppState, move workers: BgWorkers) {
+    let old = move app.bg
+    if move old is .Some(prev) { close_bg_workers(move prev) }
+    app.bg = .Some(move workers)
+}
+
+pub fn shutdown_app(move app: AppState) needs { std.sys.Fs, std.sys.Process } {
+    let AppState { recording: active_recording, bg, .. } = move app
+    if move active_recording is .Some(active) {
+        let LiveRecording { session, .. } = move active
+        let _ = recording.cancel(move session)
+    }
+    if move bg is .Some(workers) {
+        close_bg_workers(move workers)
+    }
+}

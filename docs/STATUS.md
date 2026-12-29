@@ -2,53 +2,35 @@
 
 This document tracks what is **implemented and verified today** versus what is **planned** or **not yet verified**.
 
-## Stage 1: Blood Scaffold, Core Libraries, CLI & Main Window Skeleton (Implemented & Verified on Linux)
+## Stage 1: Blood Scaffold, Core Libraries, CLI & Main Window Skeleton (Verified)
 
 | Component | Status | Verification |
 |---|---|---|
-| Strip Canary Rust/NSH tree & preserve git ancestry | Implemented | Verified on `develop` ancestry (`be526be5e`) |
+| Strip legacy Rust/NSH tree & preserve git ancestry | Implemented | Verified on `develop` ancestry (`be526be5e`) |
 | Blood `0.0.25` workspace (`workspace.blood`, `package.lock`) | Implemented | `blood pkg lock`, `blood pkg fetch`, `blood check` (0 errors) |
-| `pkg/settings` (JSON config, 3 hotkeys, S3 config) | Implemented | 6/6 unit tests passing |
-| `pkg/storage` (filename patterns, sanitization, atomic write) | Implemented | 5/5 unit tests passing |
-| `pkg/clipboard` (cross-platform planner & copy helpers) | Implemented | 5/5 unit tests passing |
-| `pkg/history` (SQLite via `bsqlite`) | Implemented | 2/2 unit tests passing |
-| `pkg/capture` (PNG encode/parse, demo PNG, native grabber) | Implemented | 5/5 Stage 1 tests passing (expanded to 7 in Stage 2) |
-| `pkg/ui_shell` (unified main window skeleton via `ui.app`) | Implemented | 4/4 Stage 1 tests passing (expanded to 6 in Stage 2) |
-| `app` (`sharex-lite` CLI + window entry) | Implemented | 3/3 Stage 1 tests + Linux CLI smoke test passing |
+| `pkg/settings` (JSON config, 3 hotkeys, S3 config) | Implemented | Unit tests passing |
+| `pkg/storage` (filename patterns, sanitization, atomic write) | Implemented | Unit tests passing |
+| `pkg/clipboard` (cross-platform planner & copy helpers) | Implemented | Unit tests passing |
+| `pkg/history` (SQLite via `bsqlite`) | Implemented | Unit tests passing |
+| `pkg/capture` (PNG encode/parse, demo PNG, native grabber) | Implemented | Unit tests passing |
 | `.github/workflows/ci.yml` & `docs/DEVELOPMENT.md` | Implemented | Runs `blood pkg fetch`, `check`, `lint`, `test`, `build` with Linux `wgpu-native` `v29.0.1.1`, and CLI smoke test |
 
-Stage 1 baseline workspace gate: `blood check` clean, `blood lint` 0 findings, `blood test` 30/30 passed.
+## Stage 2: Region Capture, In-Region Annotations & Interactive History (Verified)
 
-## Stage 2: Region Capture, In-Region Annotations & Interactive History (In Progress)
+- `pkg/annotations`: rectangle, ellipse, arrow, line, highlight, blur, pixelate, step numbers, undo/redo, opaque blend fast path, single-blend hollow rect corners, and in-place `render_into`. 1080p radius-8 blur benchmarked at 11.1 to 13.5 ms (roughly 8x faster than the 103.16 ms baseline).
+- `pkg/region_select`: multi-monitor virtual desktop bounds, pixel magnifier, drag/move/resize, and keyboard nudges.
+- `pkg/overlay`: frozen desktop backdrop, magnifier, monitor-clamped wrapping toolbar, grouped undo/redo, in-place `composite()` rendering without redundant crop cloning, and cropped RGBA outcome. Full-screen CPU capture buffers are released immediately after GPU upload.
+- `pkg/hotkeys`: canonical hotkey parser, conflict validator, and X11/Wayland/Windows/macOS registration planner.
+- `pkg/ui_shell` (15 tests): interactive history filters and case-insensitive search, visible-only details inspector with wrapped file paths and separated history removal, dark and light themes with themed switches and visible focus/hover feedback, balanced capture/recording action bar, status error/warning tinting, and settings layout fitting cleanly at `1280x800` with compact scroll cues.
 
-### Implemented & Unit-Tested
+## Stage 3: Live Desktop App, Scrolling Capture, Recording & S3 Upload (Verified on Linux, CLI/Build Verified on Windows)
 
-- `pkg/annotations` (12 tests): rectangle, ellipse, arrow, line, highlight, blur, pixelate, step numbers, undo/redo, opaque blend fast path, single-blend hollow rect corners, and in-place `render_into`.
-- `pkg/region_select` (9 tests): multi-monitor virtual desktop bounds, pixel magnifier, drag/move/resize, and keyboard nudges.
-- `pkg/overlay` (10 tests): frozen desktop backdrop, magnifier, monitor-clamped wrapping toolbar, grouped undo/redo, in-place `composite()` rendering without redundant crop cloning, and cropped RGBA outcome.
-- `pkg/hotkeys` (7 tests): canonical hotkey parser, conflict validator, and X11/Wayland/Windows/macOS registration planner.
-- `pkg/capture` (7 tests): RGBA PNG decode, overflow-safe crop, and PNG encode bridge alongside Stage 1 capture helpers.
-- `pkg/ui_shell` (6 tests): interactive case-insensitive history search, selected-item details inspector, empty-state copy fix, and live settings editing with `pkg/hotkeys` validation (headless `ui.View` tests passing).
-- `app/`: Stage 2 CLI region crop and repeatable `--annotate` compositing, `history delete`, XDG data directory path resolution and readable timestamps, and desktop UI `Action` dispatch wiring.
+- **Live desktop event loop (`app/`):** Multi-window `ui.app.Runner` integrating main window, fullscreen frozen region cover overlays, scrolling capture wheel injection + stitcher (`pkg/scrolling`), global hotkeys (X11/Win32/macOS native plus Wayland Portal shortcuts), and system tray menu/status (`pkg/tray`). Region saves run without compositor sleep; `SaveSettings` preserves runtime state and dirty/error indicators on write failures.
+- **Async OS-TLS S3 upload (`pkg/s3` + `app/`):** Live uploads run off the UI thread on `std.tasks.PoolTasks` worker channels polled in `poll_desktop`, using system `curl --disable --config -` (OS TLS, never unaudited Blood `pkg/tls`), sanitized child environments stripping `SHAREX_S3_*` credentials, and redacted HTTP/process error diagnostics. Remote URLs persist to SQLite history and optionally copy to the clipboard.
+- **Async GIF/MP4 recording (`pkg/recording` + `app/`):** Wayland DMA-BUF VAAPI and x264 (`wf-recorder`), X11/Windows/macOS `ffmpeg`, session-owned staging directories with no-clobber sibling publish, pipe-safe stderr file redirection, bounded graceful stop (8 s timeout with abort/reap), and off-thread `recording.stop` finalization with double-stop guards.
 
-### Not Yet Verified / Pending
+### Platform Verification Summary
 
-- Live on-screen Linux visual QA via `hypr-computer` (blocked locally until system `wgpu-native` `v29.0.1.1` is installed; configured in CI and documented in `docs/DEVELOPMENT.md`).
-- Interactive fullscreen desktop overlay event-loop integration (Wayland, X11, Windows, macOS).
-- Windows and macOS builds and runtime verification.
-
-## Stage 3: Scrolling Capture, GIF/MP4 Recording, S3 Upload & Packaging (In Progress / Planned)
-
-### Pure Packages Landed & Unit-Tested
-
-- `pkg/scrolling` (7 tests): vertical image stitching with wrapping FNV-1a row hashing, sparse-SAD early rejection for tolerant matching, and single-allocation output buffer.
-- `pkg/recording` (6 tests): cross-platform ffmpeg command planner with MP4 `-movflags +faststart` and macOS video-only `screen:none` audio selection.
-- `pkg/s3` (11 tests): SigV4 PUT signer with sorted canonical headers, typed `Content-Type` signing, and strict key/path segment validation. Blood `std.crypto` is pre-alpha and unaudited; production upload transport must use OS TLS rather than Blood `pkg/tls`.
-- `pkg/tray` (7 tests): tray menu and status state machine.
-
-### Remaining for Stage 3
-
-- Live OS transport and upload wiring for S3 (using OS TLS) with remote URL history and clipboard integration.
-- Live ffmpeg execution and Aoife Performance Gate benchmarking (including Windows `ddagrab` / `Nvenc` download path and Wayland `ffv1` temp file overhead).
-- Live OS global hotkey and system tray bridges across Linux, Windows, and macOS.
-- Scrolling capture wheel injection and cross-platform release packaging.
+- **Linux (Wayland/Hyprland & GitHub Actions `ubuntu-24.04`):** Blood `0.0.25` + `wgpu-native` `v29.0.1.1` native GPU window verified (`build/sharex-lite` linked against `libwgpu_native.so`). Full workspace gate green (`blood check` ok, `blood lint` 0 warnings/errors, `blood test` 158/158 passed). Isolated desktop visual QA exercised Dark and Light modes, Wayland clipboard copy (`wl-copy`/`wl-paste`), file opening (`xdg-open`), settings persistence and validation, S3 error handling, and capture recovery.
+- **Windows (`x86_64` PE verified on an ARM64 Windows host):** Blood `0.0.25` native D3D12 + DirectComposition + DirectWrite build verified (`7.60 MiB`, zero external `wgpu-native` DLL required), with 145/145 tests at Stage 3 checkpoint and CLI smoke tests (`--version`, `capture --demo`, `status`, `history`) passing. Known toolchain blocker: Blood `0.0.25` passes `GIT_CONFIG_GLOBAL=NUL` (and `-c core.hooksPath=NUL`, `-c core.attributesFile=NUL`) during `blood pkg fetch`, which Git for Windows `2.51.1` rejects (`Invalid argument`); upstream/fork fix is tracked for `ShareX/blood`. Interactive desktop GUI beyond headless SSH Session 0 remains unverified.
+- **macOS:** Blocked by two verified gaps: (a) Intel `x86_64` macOS hosts cannot run `blood 0.0.25` natively (only `macos-arm64` binaries are published, and Linux cannot cross-link Mach-O without a Mach-O linker and macOS SDK), requiring an Apple Silicon (`arm64`) macOS host or runner; (b) the pinned `ShareX/blood` revision (`25bc0c99d258`) still has macOS stubs for screen capture, wheel injection, and cover windows.

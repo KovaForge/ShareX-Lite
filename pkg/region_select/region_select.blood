@@ -5,7 +5,7 @@ namespace region_select
 @derive(Copy)
 pub struct Point { pub x: i64, pub y: i64 }
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 pub struct Bounds {
     pub left: i64
     pub top: i64
@@ -178,6 +178,13 @@ pub fn Selection.pointer_up(mut s: Selection, p: Point, shift: bool) {
     if !(s.state is .Selecting || s.state is .Moving || s.state is .Resizing) { return }
     s.pointer_move(p,shift)
     s.state = if valid(s.area) { .Ready } else { .Idle }
+}
+
+pub fn Selection.pointer_cancel(mut s: Selection) {
+    if s.state is .Selecting || s.state is .Moving || s.state is .Resizing {
+        s.area = s.original
+        s.state = if valid(s.original) { .Ready } else { .Idle }
+    }
 }
 
 pub fn Selection.double_click(mut s: Selection, p: Point) {

@@ -81,3 +81,84 @@ test "taller uniform-region scroll matches exact and tolerant paths" {
     assert tolerant.width == w && tolerant.height == h + shift
     assert tolerant.pixels.len() == expected.pixels.len()
 }
+
+test "row_sum_rejects enforces exact triangle inequality" {
+    assert row_sum_rejects(100, 120, 19)
+    assert !row_sum_rejects(100, 120, 20)
+    assert !row_sum_rejects(120, 100, 20)
+    assert row_sum_rejects(120, 100, 19)
+    assert !row_sum_rejects(500, 500, 0)
+
+    // Verify no false rejections when pixels differ symmetrically (zero sum diff).
+    let a = rows([10, 20, 30])
+    let b = rows([11, 21, 31])
+    let sums_a = frame_row_sums(a)
+    let sums_b = frame_row_sums(b)
+    // Stride is 8 bytes; two channels shift by +1 each, so row sum diff is 2 <= limit 8.
+    assert !row_sum_rejects(sums_a[0], sums_b[0], 8)
+    assert row_sum_rejects(sums_a[0], sums_b[0], 1)
+}
+
+test "capture_loop stitches multi-step scroll and stops on duplicate frame" {
+    let seq: Vec<Frame> = [rows([1,2,3]), rows([2,3,4]), rows([3,4,5]), rows([3,4,5])]
+    let grab_idx: u64 = 0
+    let scroll_calls: Vec<i32> = []
+    let out = capture_loop(
+        ScrollConfig { max_frames: 10, wheel_notches: 3, stitch: Options {} },
+        || {
+            let f = seq[grab_idx].clone()
+            grab_idx += 1
+            .Ok(move f)
+        },
+        |n| {
+            scroll_calls.push(n)
+            .Ok(())
+        },
+    )?
+    assert out.pixels == rows([1,2,3,4,5]).pixels
+    assert scroll_calls == [3, 3, 3]
+    assert grab_idx == 4
+}
+
+test "capture_loop honors max_frames cap" {
+    let seq: Vec<Frame> = [rows([1,2,3]), rows([2,3,4]), rows([3,4,5]), rows([4,5,6])]
+    let grab_idx: u64 = 0
+    let scrolls: u64 = 0
+    let out = capture_loop(
+        ScrollConfig { max_frames: 2, wheel_notches: 5, stitch: Options {} },
+        || {
+            let f = seq[grab_idx].clone()
+            grab_idx += 1
+            .Ok(move f)
+        },
+        |_n| {
+            scrolls += 1
+            .Ok(())
+        },
+    )?
+    assert out.pixels == rows([1,2,3,4]).pixels
+    assert scrolls == 1
+    assert grab_idx == 2
+}
+
+test "capture_loop rejects invalid config and propagates callback errors" {
+    let bad_cfg = ScrollConfig { max_frames: 0, wheel_notches: 3, stitch: Options {} }
+    assert capture_loop(bad_cfg, || .Ok(rows([1,2])), |_n| .Ok(())) is .Err(.InvalidConfig)
+
+    let bad_wheel = ScrollConfig { max_frames: 4, wheel_notches: 0, stitch: Options {} }
+    assert capture_loop(bad_wheel, || .Ok(rows([1,2])), |_n| .Ok(())) is .Err(.InvalidConfig)
+
+    let grab_err = capture_loop(
+        ScrollConfig { max_frames: 4, wheel_notches: 2, stitch: Options {} },
+        || .Err("screen unavailable"),
+        |_n| .Ok(()),
+    )
+    assert grab_err == .Err(.GrabFailed { detail: "screen unavailable" })
+
+    let scroll_err = capture_loop(
+        ScrollConfig { max_frames: 4, wheel_notches: 2, stitch: Options {} },
+        || .Ok(rows([1,2])),
+        |_n| .Err("input denied"),
+    )
+    assert scroll_err == .Err(.ScrollFailed { detail: "input denied" })
+}

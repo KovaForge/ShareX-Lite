@@ -1,20 +1,36 @@
 namespace recording
 
-// Stage 3 performance note (Performance Gate):
-// - Windows DesktopDuplication (`ddagrab`) paired with `Nvenc` currently forces
-//   a GPU -> CPU -> GPU round-trip via `hwdownload,format=bgra,format=yuv420p`;
-//   revisit zero-copy D3D11/CUDA surface handoff before live benchmarking.
-// - Wayland capture records an intermediate lossless `ffv1` `.mkv` temp file
-//   before transcoding MP4; track disk write bandwidth and stop latency.
+// Stage 3 performance design:
+// - Wayland MP4 encodes directly in `wf-recorder` using DMA-BUF zero-copy for
+//   VAAPI (`scale_vaapi=format=nv12`) and `-p preset=veryfast` for `libx264`.
+// - Windows DesktopDuplication (`ddagrab`) + `Nvenc` keeps D3D11/CUDA surfaces
+//   on GPU with no PCIe `hwdownload` round-trip.
+// - Software `libx264` uses `-preset veryfast` to hold real-time 1080p60.
 
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum Target { X11, Wayland, Windows, DesktopDuplication, MacOS }
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum Encoder { Software, Vaapi, VideoToolbox, Nvenc }
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum Format { Mp4, Gif }
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum PlanError { InvalidRegion, InvalidFps, InvalidQuality, InvalidOutput, InvalidSource, Unsupported }
+
+/// Errors returned by the live `ActiveSession` recording controller.
+@derive(std.Eq, std.Show)
+pub enum RecError {
+    Plan { error: PlanError }
+    Io { detail: str }
+    Process { detail: str }
+    MissingOutput { path: str }
+}
+
+/// Completed recording artifact metadata.
+@derive(std.Eq, std.Show)
+pub struct RecordingOutput {
+    pub path: str
+    pub byte_size: u64
+}
 
 @derive(Copy)
 pub struct Region {
@@ -50,6 +66,7 @@ pub struct Plan {
     pub after_stop: Vec<Command>
     // Use an exclusive working location with absent files (-n). Clean up only owned files.
     pub temporary: Vec<str>
+    pub output_path: str = ""
 }
 
 pub fn even_region(r: Region) -> Result<Region, PlanError> {
@@ -107,7 +124,10 @@ priv fn input(mut args: Vec<str>, c: Config, r: Region) -> str {
         .DesktopDuplication => {
             pair(mut args, "-f", "lavfi")
             pair(mut args, "-i", "ddagrab=output_idx=${c.screen}:framerate=${c.fps}:video_size=$size:offset_x=${r.x}:offset_y=${r.y}")
-            filter = "hwdownload,format=bgra,"
+            // Keep D3D11/CUDA surfaces on GPU for NVENC; only download to CPU for software/GIF.
+            if !(c.encoder is .Nvenc) || c.format is .Gif {
+                filter = "hwdownload,format=bgra,"
+            }
         },
         .MacOS => {
             pair(mut args, "-f", "avfoundation")
@@ -144,12 +164,17 @@ priv fn mp4(mut args: Vec<str>, c: Config, filter: str) {
         pair(mut args, "-vf", "${filter}format=nv12,hwupload")
         pair(mut args, "-c:v", "h264_vaapi")
         pair(mut args, "-qp", "${c.crf}")
+    } else if c.target is .DesktopDuplication && c.encoder is .Nvenc {
+        // Keep D3D11/CUDA surface on GPU without PCIe readback.
+        pair(mut args, "-c:v", "h264_nvenc")
+        pair(mut args, "-cq", "${c.crf}")
     } else {
         pair(mut args, "-vf", "${filter}format=yuv420p")
         pair(mut args, "-pix_fmt", "yuv420p")
         match c.encoder {
             .Software => {
                 pair(mut args, "-c:v", "libx264")
+                pair(mut args, "-preset", "veryfast")
                 pair(mut args, "-crf", "${c.crf}")
             },
             .Nvenc => {
@@ -168,7 +193,8 @@ priv fn mp4(mut args: Vec<str>, c: Config, filter: str) {
     args.push(c.output.clone())
 }
 
-// Run argv directly. Replay one lossless recording for both GIF passes.
+// Run argv directly. Wayland MP4 encodes directly in wf-recorder (zero-copy DMA-BUF
+// for VAAPI, veryfast x264 for software). GIF replays one lossless recording for both passes.
 pub fn plan(c: Config) -> Result<Plan, PlanError> {
     let r = validate(c)?
     let raw = "${c.output}.capture.mkv"
@@ -178,13 +204,31 @@ pub fn plan(c: Config) -> Result<Plan, PlanError> {
     let steps: Vec<Command> = []
     let files: Vec<str> = []
     let capture = if c.target is .Wayland {
-        let wf: Vec<str> = ["-g", "${r.x},${r.y} ${r.width}x${r.height}", "-r", "${c.fps}", "-c", "ffv1"]
+        let wf: Vec<str> = ["-g", "${r.x},${r.y} ${r.width}x${r.height}", "-r", "${c.fps}"]
         if !c.audio.is_empty() { wf.push("--audio=${c.audio}") }
-        pair(mut wf, "-f", raw)
-        if c.format is .Mp4 {
-            pair(mut args, "-i", raw)
-            mp4(mut args, c, "")
-            steps.push(Command { args: move args })
+        if c.format is .Gif {
+            pair(mut wf, "-c", "ffv1")
+            pair(mut wf, "-f", raw)
+        } else {
+            match c.encoder {
+                .Vaapi => {
+                    pair(mut wf, "-c", "h264_vaapi")
+                    pair(mut wf, "-d", c.device)
+                    pair(mut wf, "-F", "scale_vaapi=format=nv12")
+                    pair(mut wf, "-p", "qp=${c.crf}")
+                },
+                .Software => {
+                    pair(mut wf, "-c", "libx264")
+                    pair(mut wf, "-p", "preset=veryfast")
+                    pair(mut wf, "-p", "crf=${c.crf}")
+                },
+                .Nvenc => {
+                    pair(mut wf, "-c", "h264_nvenc")
+                    pair(mut wf, "-p", "cq=${c.crf}")
+                },
+                .VideoToolbox => return .Err(.Unsupported),
+            }
+            pair(mut wf, "-f", c.output)
         }
         Command { program: "wf-recorder", args: move wf }
     } else {
@@ -196,11 +240,407 @@ pub fn plan(c: Config) -> Result<Plan, PlanError> {
         } else { mp4(mut args, c, filter) }
         Command { args: move args }
     }
-    if c.target is .Wayland || c.format is .Gif { files.push(raw.clone()) }
     if c.format is .Gif {
+        files.push(raw.clone())
         files.push(palette.clone())
         steps.push(Command { args: ["-n", "-i", raw.clone(), "-vf", "palettegen", "-frames:v", "1", "-update", "1", palette.clone()] })
         steps.push(Command { args: ["-n", "-i", raw.clone(), "-i", palette.clone(), "-filter_complex", "[0:v][1:v]paletteuse", "-loop", "0", c.output.clone()] })
     }
-    .Ok(Plan { capture: move capture, after_stop: move steps, temporary: move files })
+    .Ok(Plan { capture: move capture, after_stop: move steps, temporary: move files, output_path: c.output.clone() })
+}
+
+priv const STOP_TIMEOUT_NS: u64 = 8_000_000_000u64
+
+/// Live recording child process handle managed by `start`, `stop`, and `cancel`.
+/// All capture outputs, intermediates, and logs are staged inside an exclusive
+/// session-owned directory (`stage_dir`) so `cancel` and failed `stop` never
+/// unlink a pre-existing user file and always remove partial artifacts.
+pub struct ActiveSession {
+    priv plan: Plan
+    priv child: std.sys.IoChild
+    priv running: bool
+    priv stage_dir: str
+    priv staged_output: str
+    priv stderr_log: str
+    priv staged_files: Vec<str>
+    priv final_path: str
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return true,
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    true
+}
+
+priv fn cleanup_stage(stage_dir: str, staged_files: Vec<str>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    for path in staged_files {
+        if !remove_quiet(path) { ok = false }
+    }
+    if !stage_dir.is_empty() && !remove_quiet(stage_dir) {
+        ok = false
+    }
+    ok
+}
+
+priv fn parent_dir(path: str) -> str {
+    let sep: i64 = -1
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { sep = i.to_i64() }
+    }
+    if sep < 0 { return "." }
+    if sep == 0 { return path[0..1].clone() }
+    if sep == 2 && path.len() >= 3 && path.byte(1) == ':' {
+        return path[0..3].clone()
+    }
+    path[0..sep.to_u64()].clone()
+}
+
+priv fn file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn file_ext(path: str) -> str {
+    let name = file_name(path)
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i.to_i64() }
+    }
+    if dot <= 0 { return "" }
+    name[dot.to_u64()..name.len()].clone()
+}
+
+priv fn split_stem_ext(path: str) -> (str, str) {
+    let name = file_name(path)
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i.to_i64() }
+    }
+    let dir = parent_dir(path)
+    if dot <= 0 {
+        return (std.path.join(dir, name), "")
+    }
+    let stem = name[0..dot.to_u64()].clone()
+    let ext = name[dot.to_u64()..name.len()].clone()
+    (std.path.join(dir, stem), move ext)
+}
+
+priv fn create_stage_dir(final_path: str) -> Result<str, RecError> needs { std.sys.Fs } {
+    let dir = parent_dir(final_path)
+    let (pid, seed) = std.sys.Fs.temp_seed("sharex-rec")
+    for attempt in 0..64 {
+        let candidate = std.path.join(dir, ".sharex-rec-$pid-$seed-$attempt")
+        let created: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(candidate, 448u32)
+        match created {
+            .Ok(()) => return .Ok(move candidate),
+            .Err(std.sys.IoError { kind: .Exists, path: _ }) => continue,
+            .Err(std.sys.IoError { kind, path }) => return .Err(.Io { detail: "failed to create staging dir '$path' ($kind)" }),
+        }
+    }
+    .Err(.Io { detail: "failed to allocate unique staging directory" })
+}
+
+priv fn rewrite_args(args: Vec<str>, final_path: str, staged_output: str, temps: Vec<str>, staged_temps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if arg == final_path {
+            out.push(staged_output.clone())
+            continue
+        }
+        let replaced = for i in 0..temps.len() {
+            if arg == temps[i] {
+                out.push(staged_temps[i].clone())
+                break true
+            }
+        } else { false }
+        if !replaced {
+            out.push(arg.clone())
+        }
+    }
+    move out
+}
+
+priv fn read_log_tail(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536) catch {
+        std.sys.IoError { kind: _, path: _ } => return fallback.clone(),
+    }
+    let slice = bytes.view_of()
+    let start = if slice.len() > 1024 { slice.len() - 1024 } else { 0 }
+    let tail: Vec<u8> = Vec.with_capacity(slice.len() - start)
+    tail.push_bytes(slice[start..slice.len()])
+    let text = std.sys.decode_utf8_lossy(tail).trim()
+    if text.is_empty() { fallback.clone() } else { move text }
+}
+
+priv fn publish_output(staged_path: str, requested_path: str) -> Result<str, RecError> needs { std.sys.Fs } {
+    let (base, ext) = split_stem_ext(requested_path)
+    for attempt in 0..128 {
+        let candidate = if attempt == 0 {
+            requested_path.clone()
+        } else {
+            "${base}_${attempt}${ext}"
+        }
+        let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(
+            std.path.OsPath.from_str(staged_path),
+            std.path.OsPath.from_str(candidate),
+        )
+        match linked {
+            .Ok(()) => return .Ok(move candidate),
+            .Err(std.sys.IoError { kind: .Exists, path: _ }) => continue,
+            .Err(_) => {
+                // Fallback for filesystems without hard links (e.g., exFAT/FAT32); still never overwrites.
+                let copied: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file_with(
+                    staged_path,
+                    candidate,
+                    std.sys.CopyOptions { overwrite: .FailIfExists },
+                )
+                match copied {
+                    .Ok(_) => return .Ok(move candidate),
+                    .Err(std.sys.IoError { kind: .Exists, path: _ }) => continue,
+                    .Err(std.sys.IoError { kind, path }) => return .Err(.Io { detail: "failed to publish recording to '$path' ($kind)" }),
+                }
+            },
+        }
+    }
+    .Err(.Io { detail: "failed to allocate non-colliding output path" })
+}
+
+priv fn resolve_output_path(p: Plan) -> Result<str, RecError> {
+    if !p.output_path.is_empty() {
+        return .Ok(p.output_path.clone())
+    }
+    if !p.after_stop.is_empty() {
+        let last_step = p.after_stop[p.after_stop.len() - 1]
+        if !last_step.args.is_empty() {
+            let candidate = last_step.args[last_step.args.len() - 1].clone()
+            if !candidate.is_empty() { return .Ok(move candidate) }
+        }
+    }
+    if !p.capture.args.is_empty() {
+        let candidate = p.capture.args[p.capture.args.len() - 1].clone()
+        if !candidate.is_empty() { return .Ok(move candidate) }
+    }
+    .Err(.Plan { error: .InvalidOutput })
+}
+
+/// Spawns the recording capture command defined by `p` inside an exclusive session-owned
+/// staging directory with piped stdin for graceful stop and file-redirected stderr (preventing
+/// pipe-buffer deadlocks during long recordings).
+pub fn start(p: Plan) -> Result<ActiveSession, RecError> needs { std.sys.Fs, std.sys.Process } {
+    if p.capture.program.is_empty() || p.capture.args.is_empty() {
+        return .Err(.Plan { error: .InvalidSource })
+    }
+    let final_path = resolve_output_path(p)?
+    let stage_dir = create_stage_dir(final_path)?
+    let out_ext = file_ext(final_path)
+    let staged_output = std.path.join(stage_dir, "output$out_ext")
+    let stderr_log = std.path.join(stage_dir, "capture.log")
+    let staged_temps: Vec<str> = []
+    let staged_files: Vec<str> = [staged_output.clone(), stderr_log.clone()]
+    for i in 0..p.temporary.len() {
+        let ext = file_ext(p.temporary[i])
+        let tmp = std.path.join(stage_dir, "temp-$i$ext")
+        staged_files.push(tmp.clone())
+        staged_temps.push(move tmp)
+    }
+    let staged_capture_args = rewrite_args(p.capture.args, final_path, staged_output, p.temporary, staged_temps)
+    let staged_steps: Vec<Command> = []
+    for j in 0..p.after_stop.len() {
+        let step = p.after_stop[j]
+        let step_log = std.path.join(stage_dir, "step-$j.log")
+        staged_files.push(step_log)
+        let args = rewrite_args(step.args, final_path, staged_output, p.temporary, staged_temps)
+        staged_steps.push(Command { program: step.program.clone(), args: move args })
+    }
+    let staged_plan = Plan {
+        capture: Command { program: p.capture.program.clone(), args: move staged_capture_args },
+        after_stop: move staged_steps,
+        temporary: staged_temps,
+        output_path: staged_output.clone(),
+    }
+    let cmd = std.sys.command(staged_plan.capture.program)
+    cmd.args = staged_plan.capture.args.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: stderr_log.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            let _ = cleanup_stage(stage_dir, staged_files)
+            return .Err(.Process { detail: "failed to start '$path' ($kind)" })
+        }
+    }
+    .Ok(ActiveSession {
+        plan: move staged_plan,
+        child: move child,
+        running: true,
+        stage_dir: move stage_dir,
+        staged_output: move staged_output,
+        stderr_log: move stderr_log,
+        staged_files: move staged_files,
+        final_path: move final_path,
+    })
+}
+
+/// Checks whether the underlying capture process is still running, updating cached state.
+pub fn ActiveSession.is_running(mut s: ActiveSession) -> bool {
+    if !s.running {
+        return false
+    }
+    match try s.child.try_wait() {
+        .Ok(.Some(_)) => {
+            s.running = false
+            false
+        },
+        .Ok(.None) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn stop_wf_recorder(mut child: std.sys.IoChild) -> Result<(), RecError> needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid <= 0 {
+        return .Err(.Process { detail: "wf-recorder has no valid process id" })
+    }
+    let sig_cmd = std.sys.command("kill")
+    sig_cmd.args = ["-INT", "$pid"]
+    let _ = std.sys.Process.run(sig_cmd) catch {
+        std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed to interrupt wf-recorder ($kind at $path)" }),
+        std.sys.Nonzero { output: _ } => return .Err(.Process { detail: "failed to send SIGINT to wf-recorder" }),
+    }
+    .Ok(())
+}
+
+priv fn stop_with_timeout(move session: ActiveSession, timeout_ns: u64) -> Result<RecordingOutput, RecError> needs { std.sys.Fs, std.sys.Process } {
+    let ActiveSession {
+        plan, child, running: _, stage_dir, staged_output, stderr_log, staged_files, final_path,
+    } = move session
+    let is_wf = plan.capture.program == "wf-recorder"
+    let exited_early: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+    let already_done = match exited_early {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            let _ = cleanup_stage(stage_dir, staged_files)
+            return .Err(.Process { detail: "failed checking capture process (${e.kind})" })
+        },
+    }
+    if !already_done {
+        if is_wf {
+            let sig_res = stop_wf_recorder(mut child)
+            if sig_res is .Err(err) {
+                std.sys.IoChild.abort(move child)
+                let _ = cleanup_stage(stage_dir, staged_files)
+                return .Err(move err)
+            }
+        } else {
+            let write_res: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str("q\n"))
+            if write_res is .Err(e) && !(e.kind is .BrokenPipe) {
+                std.sys.IoChild.abort(move child)
+                let _ = cleanup_stage(stage_dir, staged_files)
+                return .Err(.Process { detail: "failed sending stop signal (${e.kind})" })
+            }
+            child.close_stdin()
+        }
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(timeout_ns)
+        match waited {
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => {
+                std.sys.IoChild.abort(move child)
+                let _ = cleanup_stage(stage_dir, staged_files)
+                return .Err(.Process { detail: "timed out waiting for capture process to stop" })
+            },
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                let _ = cleanup_stage(stage_dir, staged_files)
+                return .Err(.Process { detail: "failed waiting for capture process (${e.kind})" })
+            },
+        }
+    }
+    let status = std.sys.IoChild.close_exit(move child) catch {
+        std.sys.IoError { kind, path } => {
+            let _ = cleanup_stage(stage_dir, staged_files)
+            return .Err(.Process { detail: "failed reaping capture process ($kind at $path)" })
+        }
+    }
+    let ok_exit = match status {
+        .Code { code: 0 } => true,
+        .Signal { number: 2 } => is_wf,
+        .Code { code: 130 } => is_wf,
+        _ => false,
+    }
+    if !ok_exit {
+        let detail = read_log_tail(stderr_log, "capture process exited abnormally")
+        let _ = cleanup_stage(stage_dir, staged_files)
+        return .Err(.Process { detail })
+    }
+    for j in 0..plan.after_stop.len() {
+        let step = plan.after_stop[j]
+        let step_log = std.path.join(stage_dir, "step-$j.log")
+        let cmd = std.sys.command(step.program)
+        cmd.args = step.args.clone()
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.File { path: step_log.clone(), append: false }
+        std.sys.Process.run(cmd) catch {
+            std.sys.IoError { kind, path } => {
+                let _ = cleanup_stage(stage_dir, staged_files)
+                return .Err(.Process { detail: "post-stop step failed ($kind at $path)" })
+            }
+            std.sys.Nonzero { output: _ } => {
+                let detail = read_log_tail(step_log, "post-stop step exited nonzero")
+                let _ = cleanup_stage(stage_dir, staged_files)
+                return .Err(.Process { detail })
+            }
+        }
+    }
+    let st = std.sys.Fs.stat(staged_output) catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            let _ = cleanup_stage(stage_dir, staged_files)
+            return .Err(.MissingOutput { path: move final_path })
+        }
+    }
+    if st.len == 0 {
+        let _ = cleanup_stage(stage_dir, staged_files)
+        return .Err(.MissingOutput { path: move final_path })
+    }
+    let published = match publish_output(staged_output, final_path) {
+        .Ok(path) => path,
+        .Err(err) => {
+            let _ = cleanup_stage(stage_dir, staged_files)
+            return .Err(move err)
+        },
+    }
+    let _ = cleanup_stage(stage_dir, staged_files)
+    .Ok(RecordingOutput { path: move published, byte_size: st.len })
+}
+
+/// Gracefully stops the active recording within a bounded deadline, runs any post-stop steps
+/// (such as GIF palette generation), publishes the artifact without overwriting any existing
+/// file, and removes all session-owned staged files and logs.
+pub fn stop(move session: ActiveSession) -> Result<RecordingOutput, RecError> needs { std.sys.Fs, std.sys.Process } {
+    stop_with_timeout(move session, STOP_TIMEOUT_NS)
+}
+
+/// Terminates the active capture process and deletes only session-owned staged files and logs.
+/// Never unlinks or modifies any pre-existing file at the target output path.
+pub fn cancel(move session: ActiveSession) -> Result<(), RecError> needs { std.sys.Fs, std.sys.Process } {
+    let ActiveSession { child, stage_dir, staged_files, .. } = move session
+    std.sys.IoChild.abort(move child)
+    if !cleanup_stage(stage_dir, staged_files) {
+        return .Err(.Io { detail: "failed to remove staging files in '$stage_dir'" })
+    }
+    .Ok(())
 }

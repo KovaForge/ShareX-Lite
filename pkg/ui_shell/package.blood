@@ -5,8 +5,8 @@ Package {
     caps: []
     deps: [
         Dep { name: "hotkeys" }
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Git { url: "https://github.com/ShareX/blood", rev: "25bc0c99d2588fb1940b595c2afdadb09d6bc0e0", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Git { url: "https://github.com/ShareX/blood", rev: "25bc0c99d2588fb1940b595c2afdadb09d6bc0e0", path: "pkg/ui/app" }, allow_ffi: true }
     ]
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui_shell/*_tests.blood"] }

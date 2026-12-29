@@ -121,3 +121,162 @@ test "sign_put_typed sorts content-type header and rejects control chars" {
         assert sign_put_typed(config(), "a b.png", "image/png\n", body, utc) is .Err(.InvalidContentType)
     }
 }
+
+test "credentials_from_env reads required and optional token" {
+    provide { std.sys.Env.Test } {
+        assert credentials_from_env() is .Err(.MissingCredentials)
+        std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "AKIAEXAMPLE")
+        assert credentials_from_env() is .Err(.MissingCredentials)
+        std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "secret-example")
+        let c = credentials_from_env()?
+        assert c.access_key_id == "AKIAEXAMPLE"
+        assert c.secret_access_key == "secret-example"
+        assert c.session_token == ""
+        std.sys.Env.Test.set("SHAREX_S3_SESSION_TOKEN", "tok-123")
+        let c2 = credentials_from_env()?
+        assert c2.session_token == "tok-123"
+    }
+}
+
+test "now_amz_date formats basic ISO 8601 UTC" {
+    provide { std.sys.Clock.Live } {
+        let s = now_amz_date()
+        assert s.len() == 16
+        assert s.byte(8) == 'T'
+        assert s.byte(15) == 'Z'
+        assert timestamp(s)
+    }
+}
+
+test "build_curl_config escapes quotes and backslashes and rejects control chars" {
+    let creds = Credentials {
+        access_key_id: "TESTID",
+        secret_access_key: "example-test-value",
+        session_token: "tok-abc",
+    }
+    let signed = sign_put_with_creds(config(), "shot.png", "image/png", std.bytes.of_str("abc"), creds, "20260102T030405Z")?
+    let cfg = build_curl_config(signed, "C:\\shots\\\"my file\".png")?
+    assert cfg.contains("url = \"https://example-bucket.s3.us-east-1.amazonaws.com/screens/shot.png\"\n")
+    assert cfg.contains("request = \"PUT\"\n")
+    assert cfg.contains("upload-file = \"C:\\\\shots\\\\\\\"my file\\\".png\"\n")
+    assert cfg.contains("header = \"Authorization: AWS4-HMAC-SHA256 ")
+    assert cfg.contains("header = \"x-amz-security-token: tok-abc\"\n")
+    assert cfg.contains("header = \"content-type: image/png\"\n")
+
+    assert build_curl_config(signed, "") is .Err(.InvalidConfig { detail: _ })
+    assert build_curl_config(signed, "a\nb.png") is .Err(.InvalidConfig { detail: _ })
+    assert build_curl_config(signed, "a\rb.png") is .Err(.InvalidConfig { detail: _ })
+    assert build_curl_config(signed, "a\0b.png") is .Err(.InvalidConfig { detail: _ })
+
+    signed.headers.insert("x-test", "bad\nheader")
+    assert build_curl_config(signed, "ok.png") is .Err(.InvalidConfig { detail: _ })
+}
+
+test "curl_args disables config first enforces https and keeps secrets out of argv" {
+    let args = curl_args()
+    assert !args.is_empty()
+    assert args[0] == "--disable"
+    assert args.contains("--silent")
+    assert args.contains("--show-error")
+    assert args.contains("--max-redirs")
+    assert args.contains("0")
+    assert args.contains("--proto")
+    assert args.contains("=https")
+    assert args.contains("--proto-redir")
+    assert args.contains("-all")
+    assert args.contains("--connect-timeout")
+    assert args.contains("15")
+    assert args.contains("--max-time")
+    assert args.contains("120")
+    assert args.contains("--write-out")
+    assert args.contains("\n%{http_code}")
+    assert args.contains("--config")
+    assert args.contains("-")
+    for a in args {
+        assert !a.contains("Authorization")
+        assert !a.contains("security-token")
+    }
+}
+
+test "filter_curl_env strips S3 credential variables and malformed entries" {
+    let raw: Vec<str> = [
+        "PATH=/usr/bin",
+        "SHAREX_S3_ACCESS_KEY_ID=AKIASECRET",
+        "SHAREX_S3_SECRET_ACCESS_KEY=SUPERSECRET",
+        "SHAREX_S3_SESSION_TOKEN=TOKSECRET",
+        "sharex_s3_access_key_id=lower-secret",
+        "SSL_CERT_FILE=/etc/ssl/cert.pem",
+        "MALFORMED_NO_EQUALS",
+        "BAD\0KEY=1",
+    ]
+    let posix = filter_curl_env(raw, false)
+    assert posix.contains("PATH=/usr/bin")
+    assert posix.contains("SSL_CERT_FILE=/etc/ssl/cert.pem")
+    assert posix.contains("sharex_s3_access_key_id=lower-secret")
+    assert !posix.contains("SHAREX_S3_ACCESS_KEY_ID=AKIASECRET")
+    assert !posix.contains("SHAREX_S3_SECRET_ACCESS_KEY=SUPERSECRET")
+    assert !posix.contains("SHAREX_S3_SESSION_TOKEN=TOKSECRET")
+    assert !posix.contains("MALFORMED_NO_EQUALS")
+    assert !posix.contains("BAD\0KEY=1")
+
+    let win = filter_curl_env(raw, true)
+    assert win.contains("PATH=/usr/bin")
+    assert win.contains("SSL_CERT_FILE=/etc/ssl/cert.pem")
+    assert !win.contains("SHAREX_S3_ACCESS_KEY_ID=AKIASECRET")
+    assert !win.contains("SHAREX_S3_SECRET_ACCESS_KEY=SUPERSECRET")
+    assert !win.contains("SHAREX_S3_SESSION_TOKEN=TOKSECRET")
+    assert !win.contains("sharex_s3_access_key_id=lower-secret")
+}
+
+test "parse_curl_response handles 2xx errors and returns fixed diagnostic without echoing body" {
+    let ok = parse_curl_response("\n200", "https://cdn.example/shot.png")?
+    assert ok.status_code == 200
+    assert ok.public_url == "https://cdn.example/shot.png"
+
+    let created = parse_curl_response("ok\n201\n", "https://cdn.example/shot.png")?
+    assert created.status_code == 201
+
+    let leaked_xml = "<Error><Code>AccessDenied</Code><Message>bad Authorization=AWS4-SECRET X-Amz-Security-Token=TOK123</Message></Error>\n403\n"
+    let err = parse_curl_response(leaked_xml, "https://cdn.example/shot.png")
+    match err {
+        .Err(.HttpStatus { code, body }) => {
+            assert code == 403
+            assert body == "S3 upload rejected with HTTP 403"
+            assert !body.contains("AWS4-SECRET")
+            assert !body.contains("TOK123")
+            assert !body.contains("AccessDenied")
+        },
+        _ => assert false,
+    }
+
+    assert parse_curl_response("not-a-code", "https://cdn.example/shot.png") is .Err(.InvalidResponse { detail: _ })
+}
+
+test "sanitized_curl_env omits ambient S3 credential variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        std.sys.Env.Test.set("SHAREX_S3_ACCESS_KEY_ID", "AKIASECRET")
+        std.sys.Env.Test.set("SHAREX_S3_SECRET_ACCESS_KEY", "SUPERSECRET")
+        std.sys.Env.Test.set("SHAREX_S3_SESSION_TOKEN", "TOKSECRET")
+        let env = sanitized_curl_env()
+        assert env.contains("PATH=/usr/bin")
+        for entry in env {
+            let eq = std.text.find_byte_in(entry, 0, entry.len(), 61u8)
+            let key = entry[0..eq]
+            assert !is_s3_secret_env_key(key, std.os.target() is .Windows)
+        }
+    }
+}
+
+test "upload_file rejects missing file and invalid path without leaking secrets" {
+    let creds = Credentials {
+        access_key_id: "TESTID",
+        secret_access_key: "example-test-value",
+    }
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess } {
+        let bad = upload_file(config(), "shot.png", "image/png", "bad\npath.png", creds, "20260102T030405Z")
+        assert bad is .Err(.InvalidConfig { detail: _ })
+        let missing = upload_file(config(), "shot.png", "image/png", "/nonexistent/sharex-s3-missing.png", creds, "20260102T030405Z")
+        assert missing is .Err(.Io { detail: _ })
+    }
+}

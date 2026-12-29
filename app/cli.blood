@@ -61,6 +61,11 @@ pub struct AppState {
     pub config_path: str
     pub db_path: str
     pub settings: settings.Settings
+    pub pick: Option<CaptureTask> = .None
+    pub recording: Option<LiveRecording> = .None
+    pub bg: Option<BgWorkers> = .None
+    pub stopping_recording: bool = false
+    pub active_uploads: u64 = 0
 }
 
 /// Returns the CLI usage help text.
@@ -687,7 +692,7 @@ priv fn validate_and_canonicalize_hotkeys(
     })
 }
 
-priv fn folder_opener_program(target_os: std.os.Os) -> str {
+priv fn opener_program(target_os: std.os.Os) -> str {
     match target_os {
         .MacOs => "open"
         .Windows => "explorer"
@@ -695,18 +700,18 @@ priv fn folder_opener_program(target_os: std.os.Os) -> str {
     }
 }
 
-priv fn launch_folder_opener(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+priv fn launch_path_opener(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let trimmed = path.trim()
     if trimmed.is_empty() {
-        return .Err("save folder path is empty")
+        return .Err("path is empty")
     }
     let exists = std.sys.Fs.exists(trimmed) catch {
-        std.sys.IoError { kind, .. } => return .Err("could not inspect folder: $kind")
+        std.sys.IoError { kind, .. } => return .Err("could not inspect path: $kind")
     }
     if !exists {
-        return .Err("folder does not exist: $trimmed")
+        return .Err("path does not exist: $trimmed")
     }
-    let program = folder_opener_program(std.os.target())
+    let program = opener_program(std.os.target())
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, trimmed)
     let opts = std.sys.SpawnOptions {
@@ -765,6 +770,21 @@ pub fn build_shell_config(
     }
 }
 
+priv fn sync_shell_config_from_settings(mut app: AppState) {
+    app.shell.config.save_folder = app.settings.save_folder.clone()
+    app.shell.config.copy_to_clipboard = app.settings.copy_image_to_clipboard
+    app.shell.config.s3_enabled = app.settings.s3.enabled
+    app.shell.config.s3_bucket = app.settings.s3.bucket.clone()
+    app.shell.config.s3_region = app.settings.s3.r#region.clone()
+    app.shell.config.s3_endpoint = app.settings.s3.endpoint.clone()
+    app.shell.config.s3_prefix = app.settings.s3.object_prefix.clone()
+    app.shell.config.s3_custom_domain = app.settings.s3.custom_domain.clone()
+    app.shell.config.s3_path_style = app.settings.s3.path_style
+    app.shell.config.region_hotkey = app.settings.hotkeys.r#region.clone()
+    app.shell.config.scrolling_hotkey = app.settings.hotkeys.scrolling.clone()
+    app.shell.config.record_hotkey = app.settings.hotkeys.record.clone()
+}
+
 /// Handles a side-effecting `ui_shell.Action` emitted by the desktop window loop.
 pub fn handle_ui_action(
     mut app: AppState,
@@ -805,7 +825,7 @@ pub fn handle_ui_action(
             }
         }
         .OpenFolder { path } => {
-            match launch_folder_opener(path) {
+            match launch_path_opener(path) {
                 .Ok(()) => ui_shell.set_status(mut app.shell, "Opened folder: ${path.trim()}")
                 .Err(msg) => ui_shell.set_status(mut app.shell, "Open folder failed: $msg")
             }
@@ -824,6 +844,20 @@ pub fn handle_ui_action(
             scrolling_hotkey,
             record_hotkey,
         } => {
+            let attempted_draft = ui_shell.SettingsDraft {
+                save_folder: save_folder.trim(),
+                copy_to_clipboard,
+                s3_enabled,
+                s3_bucket: s3_bucket.trim(),
+                s3_region: s3_region.trim(),
+                s3_endpoint: s3_endpoint.trim(),
+                s3_prefix: s3_prefix.trim(),
+                s3_custom_domain: s3_custom_domain.trim(),
+                s3_path_style,
+                region_hotkey: region_hotkey.trim(),
+                scrolling_hotkey: scrolling_hotkey.trim(),
+                record_hotkey: record_hotkey.trim(),
+            }
             let canonical_hotkeys = match validate_and_canonicalize_hotkeys(
                 region_hotkey,
                 scrolling_hotkey,
@@ -831,102 +865,64 @@ pub fn handle_ui_action(
             ) {
                 .Ok(hk) => hk
                 .Err(msg) => {
+                    sync_shell_config_from_settings(mut app)
+                    app.shell.draft = move attempted_draft
+                    app.shell.settings_error = "Settings error: $msg"
                     ui_shell.set_status(mut app.shell, "Settings error: $msg")
                     return
                 }
             }
             let next = app.settings.clone()
-            next.save_folder = save_folder.trim()
-            next.copy_image_to_clipboard = copy_to_clipboard
-            next.s3.enabled = s3_enabled
-            next.s3.bucket = s3_bucket.trim()
-            next.s3.r#region = s3_region.trim()
-            next.s3.endpoint = s3_endpoint.trim()
-            next.s3.object_prefix = s3_prefix.trim()
-            next.s3.custom_domain = s3_custom_domain.trim()
-            next.s3.path_style = s3_path_style
+            next.save_folder = attempted_draft.save_folder.clone()
+            next.copy_image_to_clipboard = attempted_draft.copy_to_clipboard
+            next.s3.enabled = attempted_draft.s3_enabled
+            next.s3.bucket = attempted_draft.s3_bucket.clone()
+            next.s3.r#region = attempted_draft.s3_region.clone()
+            next.s3.endpoint = attempted_draft.s3_endpoint.clone()
+            next.s3.object_prefix = attempted_draft.s3_prefix.clone()
+            next.s3.custom_domain = attempted_draft.s3_custom_domain.clone()
+            next.s3.path_style = attempted_draft.s3_path_style
             next.hotkeys = canonical_hotkeys
             settings.save(app.config_path, next) catch {
                 e => {
-                    ui_shell.set_status(mut app.shell, "Save failed: ${settings.Error.message(e)}")
+                    sync_shell_config_from_settings(mut app)
+                    app.shell.draft = move attempted_draft
+                    let err_msg = "Save failed: ${settings.Error.message(e)}"
+                    app.shell.settings_error = err_msg.clone()
+                    ui_shell.set_status(mut app.shell, err_msg)
                     return
                 }
             }
-            app.shell.config.region_hotkey = next.hotkeys.r#region.clone()
-            app.shell.config.scrolling_hotkey = next.hotkeys.scrolling.clone()
-            app.shell.config.record_hotkey = next.hotkeys.record.clone()
-            app.shell.draft.region_hotkey = next.hotkeys.r#region.clone()
-            app.shell.draft.scrolling_hotkey = next.hotkeys.scrolling.clone()
-            app.shell.draft.record_hotkey = next.hotkeys.record.clone()
             app.settings = move next
+            sync_shell_config_from_settings(mut app)
+            app.shell.draft = ui_shell.draft_from_config(app.shell.config)
+            app.shell.settings_error = ""
             ui_shell.set_status(mut app.shell, "Settings saved")
         }
-        .RegionCapture => {
-            let captured = capture.capture_screen_to_png(.None, "") catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Capture failed: ${capture.Error.message(e)}")
-                    return
-                }
-            }
-            let ts = storage.now_timestamp()
-            let formatted = storage.format_filename(app.settings.filename_pattern, ts, "ShareX-Lite", "png")
-            let stem = strip_png_ext(formatted)
-            let saved_path = storage.save_bytes_atomic(app.settings.save_folder, stem, "png", captured.png_bytes) catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Save failed: ${storage.Error.message(e)}")
-                    return
-                }
-            }
-            let clip_note = ""
-            if app.settings.copy_image_to_clipboard {
-                clipboard.copy_png_file(saved_path) catch {
-                    e => {
-                        clip_note = " (clipboard skipped: ${clipboard.Error.message(e)})"
-                    }
-                }
-            }
-            history.init(app.db_path) catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Saved $saved_path (history error: ${history.Error.message(e)})")
-                    return
-                }
-            }
-            let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-            let row_id = history.add(
-                app.db_path,
-                history.NewEntry {
-                    created_at: now_secs,
-                    kind: .Region,
-                    file_path: saved_path.clone(),
-                    width: captured.width,
-                    height: captured.height,
-                    byte_size: captured.png_bytes.len(),
-                    remote_url: "",
-                },
-            ) catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Saved $saved_path (history error: ${history.Error.message(e)})")
-                    return
-                }
-            }
-            let item = ui_shell.HistoryItem {
-                id: row_id,
-                title: file_basename(saved_path),
-                kind_label: kind_display(.Region),
-                timestamp_label: format_timestamp_utc(now_secs),
-                file_path: saved_path.clone(),
-                dimensions_label: "${captured.width}x${captured.height}",
-                remote_url: "",
-            }
-            ui_shell.prepend_item(mut app.shell, move item)
-            ui_shell.set_status(mut app.shell, "Captured ${captured.width}x${captured.height} -> $saved_path$clip_note")
-        }
-        .ScrollingCapture => {
-            ui_shell.set_status(mut app.shell, "Scrolling capture wiring is scheduled for Stage 3")
-        }
+        .RegionCapture => request_pick(mut app, .Region)
+        .ScrollingCapture => request_pick(mut app, .Scrolling)
         .Record => {
-            ui_shell.set_status(mut app.shell, "GIF/MP4 recording wiring is scheduled for Stage 3")
+            let format = app.shell.recording_format.clone()
+            if app.recording.is_some() { stop_recording(mut app) }
+            else { request_pick(mut app, .Recording { format: recording_format(format) }) }
         }
+        .StartRecording { format } => request_pick(mut app, .Recording { format: recording_format(format) })
+        .StopRecording => stop_recording(mut app)
+        .CancelRecording => cancel_recording(mut app)
+        .OpenFile { path } => {
+            match launch_path_opener(path) {
+                .Ok(()) => ui_shell.set_status(mut app.shell, "Opened ${file_basename(path)}")
+                .Err(msg) => ui_shell.set_status(mut app.shell, "Open file failed: $msg")
+            }
+        }
+        .UploadSelected { id, path } => {
+            request_upload_capture(mut app, id, path, "")
+        }
+        .CopyRemoteUrl { url } => {
+            let note = copy_text_note(url, "Copied URL to clipboard")
+            ui_shell.set_status(mut app.shell, note)
+        }
+        .ToggleTheme { dark } => app.shell.theme = if dark { .Dark } else { .Light }
     }
 }
 

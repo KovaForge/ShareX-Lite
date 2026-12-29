@@ -193,3 +193,41 @@ test "render_into updates buffer in place and accessors reflect history" {
     doc.render_into(mut bad)
     assert bad.pixels.len() == 3
 }
+
+test "row sweep rounds all channels and respects clipped and single-pixel bounds" {
+    let base = ImageBuffer { width: 3, height: 2, pixels: [
+        0,10,20,30, 8,18,28,38, 90,91,92,93,
+        16,26,36,46, 24,34,44,54, 94,95,96,97
+    ] }
+    let clipped = Annotation { tool: .Blur, x: -1, y: -1, width: 3, height: 3, size: 1 }
+    assert paint(clipped,base).pixels == [
+        12,22,32,42, 12,22,32,42, 90,91,92,93,
+        12,22,32,42, 12,22,32,42, 94,95,96,97
+    ]
+    let one = Annotation { tool: .Blur, x: 2, y: 1, width: 1, height: 1, size: 255 }
+    assert paint(one,base).pixels == base.pixels
+}
+
+test "row sweep matches a direct clipped box average for each channel" {
+    let base = blank(9,7)
+    for i in 0..base.pixels.len() { base.pixels[i] = ((i*39+i/7)%251).to_u8() }
+    for radius in [1u8,2,4,12] {
+        let blurred = paint(Annotation { tool: .Blur, x: 0, y: 0, width: 9, height: 7, size: radius },base)
+        let r = radius.to_u64()
+        for y in 0..7 {
+            for x in 0..9 {
+                for k in 0..4 {
+                    let count: u64 = 0
+                    let sum: u64 = 0
+                    for sy in (y-std.num.min(y,r))..std.num.min(y+r+1,7) {
+                        for sx in (x-std.num.min(x,r))..std.num.min(x+r+1,9) {
+                            sum += base.pixels[(sy*9+sx)*4+k].to_u64()
+                            count += 1
+                        }
+                    }
+                    assert blurred.pixels[(y*9+x)*4+k] == ((sum+count/2)/count).to_u8()
+                }
+            }
+        }
+    }
+}

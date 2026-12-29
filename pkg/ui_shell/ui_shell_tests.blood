@@ -261,3 +261,111 @@ test "headless draw renders history states and settings views" {
     draw(s, mut v_err)
     assert v_err.node_count() > v_set.node_count()
 }
+
+test "recording actions follow confirmed recorder state and preserve the chosen format" {
+    let s = new_state(sample_config())
+    assert !s.is_recording && s.recording_format == "mp4"
+    assert update_state(mut s,.CancelRecording) is .None
+    assert update_state(mut s,.ToggleRecording) is .StartRecording { format: "mp4" }
+    assert !s.is_recording
+    assert update_state(mut s,.ToggleRecordingFormat) is .None
+    assert update_state(mut s,.ToggleRecording) is .StartRecording { format: "gif" }
+    set_recording_state(mut s,true,"00:07")
+    assert s.is_recording && s.recording_elapsed == "00:07"
+    assert update_state(mut s,.ToggleRecordingFormat) is .None
+    assert s.recording_format == "gif"
+    assert update_state(mut s,.ToggleRecording) is .StopRecording
+    assert update_state(mut s,.CancelRecording) is .CancelRecording
+    set_recording_state(mut s,false,"00:07")
+    assert !s.is_recording && s.recording_elapsed.is_empty()
+}
+
+test "history opens files and guards upload and URL copy with saved state" {
+    let s = new_state(sample_config())
+    assert update_state(mut s,.OpenSelectedFile) is .OpenFile { path: "/tmp/captures/region_1.png" }
+    assert update_state(mut s,.UploadSelected) is .None
+    assert update_state(mut s,.CopySelectedUrl) is .CopyRemoteUrl { url: "https://example.invalid/region_1.png" }
+    let _ = update_state(mut s,.SelectItem { id: 2 })
+    assert update_state(mut s,.CopySelectedUrl) is .None
+    s.config.s3_bucket = "demo-bucket"
+    assert update_state(mut s,.UploadSelected) is .UploadSelected { id: 2, path: "/tmp/captures/scroll_2.png" }
+    assert !set_item_remote_url(mut s,99,"https://example.invalid/absent")
+    assert set_item_remote_url(mut s,2,"https://example.invalid/new")
+    assert update_state(mut s,.CopySelectedUrl) is .CopyRemoteUrl { url: "https://example.invalid/new" }
+}
+
+test "light and dark render usable inspector and recording controls at both widths" {
+    let s = new_state(sample_config())
+    s.config.s3_enabled = true
+    set_recording_state(mut s,true,"00:08")
+    let root = ui.key("root")
+    for mode in [ThemeMode.Dark,ThemeMode.Light] {
+        if mode != s.theme {
+            assert update_state(mut s,.ToggleTheme) is .ToggleTheme { dark: false }
+        }
+        for dims in [(640.0f32,520.0f32),(1280.0f32,800.0f32)] {
+            let w = ui.Scene.new<Msg>(dims.0,dims.1)
+            let sh = ui.Window.headless(if mode is .Dark { .Dark } else { .Light })
+            let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+            let inspector = root.child("history_panel").child("history_body").child("inspector")
+            let .Some(panel) = w.rect_of(inspector) else { fail std.NotFound {} }
+            assert panel.w >= 230.0 && panel.x+panel.w <= dims.0
+            for id in [inspector.child("copy_actions").child("btn_copy_img"),
+                inspector.child("file_actions").child("btn_open_file"),
+                inspector.child("remote_actions").child("btn_copy_url")] {
+                let .Some(at) = w.rect_of(id) else { fail std.NotFound {} }
+                assert at.w > 0.0 && at.h > 0.0 && at.x+at.w <= panel.x+panel.w && at.y+at.h <= panel.y+panel.h
+            }
+            let .Some(cancel) = w.rect_of(root.child("recording").child("cancel_recording")) else { fail std.NotFound {} }
+            assert cancel.w > 0.0 && cancel.x+cancel.w <= dims.0
+        }
+    }
+    assert update_state(mut s,.ToggleTheme) is .ToggleTheme { dark: true }
+}
+
+priv struct ShellTest {
+    shell: ShellState
+    action: Action = .None
+}
+
+priv fn draw_test_shell(s: ShellTest, mut v: ui.View<Msg>) { draw(s.shell,mut v) }
+
+priv fn on_test_shell(mut s: ShellTest, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.action = update_state(mut s.shell,move msg)
+    cmds
+}
+
+priv fn click_shell(mut w: ui.Scene<Msg>, mut s: ShellTest, id: ui.Id) fails { std.NotFound } {
+    let .Some(at) = w.rect_of(id) else { fail std.NotFound {} }
+    let x = at.x+at.w/2.0
+    let y = at.y+at.h/2.0
+    w.input_with(mut s,.Down { x, y },draw_test_shell,on_test_shell)
+    w.input_with(mut s,.Up { x, y },draw_test_shell,on_test_shell)
+}
+
+test "headless recording and inspector buttons dispatch their visible actions" {
+    let s = ShellTest { shell: new_state(sample_config()) }
+    s.shell.config.s3_enabled = true
+    let w = ui.Scene.new<Msg>(640.0,520.0)
+    let sh = ui.Window.headless(.Dark)
+    let root = ui.key("root")
+    let rec = root.child("recording")
+    let inspector = root.child("history_panel").child("history_body").child("inspector")
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw_test_shell)
+    click_shell(mut w,mut s,rec.child("recording_format"))?
+    click_shell(mut w,mut s,rec.child("toggle_recording"))?
+    assert s.action is .StartRecording { format: "gif" }
+    set_recording_state(mut s.shell,true,"00:01")
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw_test_shell)
+    click_shell(mut w,mut s,rec.child("toggle_recording"))?
+    assert s.action is .StopRecording
+    click_shell(mut w,mut s,rec.child("cancel_recording"))?
+    assert s.action is .CancelRecording
+    click_shell(mut w,mut s,inspector.child("file_actions").child("btn_open_file"))?
+    assert s.action is .OpenFile { path: "/tmp/captures/region_1.png" }
+    click_shell(mut w,mut s,inspector.child("remote_actions").child("btn_upload"))?
+    assert s.action is .UploadSelected { id: 1, .. }
+    click_shell(mut w,mut s,inspector.child("remote_actions").child("btn_copy_url"))?
+    assert s.action is .CopyRemoteUrl { url: "https://example.invalid/region_1.png" }
+}

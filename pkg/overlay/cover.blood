@@ -1,0 +1,238 @@
+namespace overlay
+
+// Pointer positions are fractions of the cover's logical extent, including
+// positions just outside it while the toolkit holds pointer capture.
+pub enum CoverMsg {
+    Down { index: u32, x: f32, y: f32, double_click: bool }
+    Move { index: u32, x: f32, y: f32, shift: bool }
+    Up { index: u32, x: f32, y: f32, shift: bool }
+    PointerCancelled
+    Input { event: Event }
+}
+
+@derive(Copy)
+priv struct CoverPreview {
+    image: ui.ImageId
+    area: region_select.Bounds
+    revision: u64
+}
+
+/// Makes a pixel-space canvas from frozen displays in cover-index order.
+/// Mixed-density monitors use the highest scale so a high-DPI crop retains
+/// its detail. Lower-density screens are sampled once during setup.
+pub fn create_from_displays(shots: [ui.DisplayShot]) -> Option<Overlay> {
+    let scale = 1.0
+    for shot in shots {
+        if shot.pixel_w == 0 || shot.pixel_h == 0 || shot.width_pt <= 0.0 || shot.height_pt <= 0.0 ||
+            shot.rgba.len()%4 != 0 || shot.rgba.len()/4/shot.pixel_w.to_u64() != shot.pixel_h.to_u64() ||
+            shot.rgba.len()/4%shot.pixel_w.to_u64() != 0 { return .None }
+        scale = std.num.max(scale,shot.scale)
+    }
+    let monitors: Vec<region_select.Bounds> = []
+    for shot in shots {
+        let x = shot.origin_x.to_f64()
+        let y = shot.origin_y.to_f64()
+        monitors.push(region_select.Bounds {
+            left: (x*scale).round().to_i64(), top: (y*scale).round().to_i64(),
+            right: ((x+shot.width_pt)*scale).round().to_i64(),
+            bottom: ((y+shot.height_pt)*scale).round().to_i64()
+        })
+    }
+    let .Some(d) = region_select.virtual_bounds(monitors) else { return .None }
+    let w = d.width().to_u64()
+    let h = d.height().to_u64()
+    if w > 2147483647 || h > 2147483647 { return .None }
+    let pixels: Vec<u8> = Vec.filled(w*h*4,0)
+    for i in 0..shots.len {
+        let shot = shots[i]
+        let b = monitors[i]
+        let bw = b.width().to_u64()
+        let bh = b.height().to_u64()
+        let sw = shot.pixel_w.to_u64()
+        let sh = shot.pixel_h.to_u64()
+        for y in 0..bh {
+            let dst = ((y+(b.top-d.top).to_u64())*w+(b.left-d.left).to_u64())*4
+            let src = (y*sh/bh)*sw*4
+            if bw == sw {
+                pixels.copy_from_slice(dst,shot.rgba,src,4*sw)
+            } else {
+                for x in 0..bw {
+                    let at = src+(x*sw/bw)*4
+                    for k in 0..4 { pixels[dst+x*4+k] = shot.rgba[at+k] }
+                }
+            }
+        }
+    }
+    let .Some(ov) = create(monitors,annotations.ImageBuffer { width: w, height: h, pixels: move pixels }) else { return .None }
+    ov.chrome_scale = scale
+    .Some(move ov)
+}
+
+priv fn cover_point(s: Overlay, index: u32, x: f32, y: f32) -> Option<region_select.Point> {
+    let i = index.to_u64()
+    if i >= s.monitors.len() { return .None }
+    let b = s.monitors[i]
+    .Some(point(b.left+(x*b.width().to_f32()).floor().to_i64(),
+        b.top+(y*b.height().to_f32()).floor().to_i64()))
+}
+
+pub fn apply_cover_msg(mut ov: Overlay, shot: ui.DisplayShot, move msg: CoverMsg) -> Outcome {
+    if shot.pixel_w == 0 || shot.pixel_h == 0 { return .Active }
+    match move msg {
+        .Input(event) => dispatch(mut ov,event),
+        .PointerCancelled => dispatch(mut ov,.PointerCancelled),
+        .Down { index, x, y, double_click } => {
+            let .Some(at) = cover_point(ov,index,x,y) else { return .Active }
+            if double_click && ov.tool() is .Select {
+                dispatch(mut ov,.DoubleClick(at))
+            } else {
+                dispatch(mut ov,.Down(at))
+            }
+        },
+        .Move { index, x, y, shift } => {
+            let .Some(at) = cover_point(ov,index,x,y) else { return .Active }
+            dispatch(mut ov,.Motion { at, shift })
+        },
+        .Up { index, x, y, shift } => {
+            let .Some(at) = cover_point(ov,index,x,y) else { return .Active }
+            dispatch(mut ov,.Up { at, shift })
+        },
+    }
+}
+
+/// Upload preview texels on the cover's own window before drawing. The
+/// backdrop ID belongs to the caller and can be uploaded once per cover.
+pub fn sync_cover(mut ov: Overlay, index: u32, mut window: ui.Window) needs { ui.WindowHost } {
+    let i = index.to_u64()
+    if i >= ov.monitors.len() || (ov.history.is_empty() && ov.pending.is_empty()) { return }
+    let .Some(area) = ov.area() else { return }
+    let .Some(part) = intersect(area,ov.monitors[i]) else { return }
+    let old = ov.cover_previews.lookup(index)
+    if old is .Some(p) && p.revision == ov.preview_revision { return }
+    let previous = if old is .Some(p) { p.image } else { ui.ImageId.none() }
+    let image = if ov.pending.is_empty() && part == area && ov.committed is .Some(frame) {
+        window.replace_image(previous,frame.pixels,frame.width,frame.height)
+    } else {
+        let .Some(frame) = ov.composite() else { return }
+        if part == area {
+            window.replace_image(previous,frame.pixels,frame.width,frame.height)
+        } else {
+            let w = part.width().to_u64()
+            let h = part.height().to_u64()
+            let slice: Vec<u8> = Vec.with_capacity(w*h*4)
+            for y in 0..h {
+                let start = ((y+(part.top-area.top).to_u64())*frame.width+(part.left-area.left).to_u64())*4
+                slice.push_bytes(frame.pixels.view_of()[start..start+4*w])
+            }
+            window.replace_image(previous,slice,w,h)
+        }
+    }
+    if !image.is_none() {
+        ov.cover_previews.insert(index,CoverPreview { image, area: part, revision: ov.preview_revision })
+    }
+}
+
+/// Releases preview texture state before a cover closes or is replaced.
+pub fn release_cover(mut ov: Overlay, index: u32, mut window: ui.Window) needs { ui.WindowHost } {
+    if ov.cover_previews.remove(index) is .Some(p) { window.release_image(p.image) }
+}
+
+priv fn cover_input(index: u32, e: ui.InputEvent) -> ui.Reply<CoverMsg> {
+    let x = if e.rect.w > 0.0 { e.x/e.rect.w } else { 0.0 }
+    let y = if e.rect.h > 0.0 { e.y/e.rect.h } else { 0.0 }
+    match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Down { index, x, y, double_click: clicks == 2 }),
+        .Move => .Send(.Move { index, x, y, shift: e.mods.shift }),
+        .Up { button: .Left } => .Send(.Up { index, x, y, shift: e.mods.shift }),
+        .Cancel => .Send(.PointerCancelled),
+        .Text { text } => .Send(.Input(.TextInput(text.clone()))),
+        .Key { key: .Space, .. } => .Send(.Input(.TextInput(" "))),
+        _ => .Pass,
+    }
+}
+
+priv fn cover_keys(mut v: ui.View<CoverMsg>) {
+    let mods = ui.Mods {}
+    v.key(.Escape,mods,.Input(.Action(.Cancel)))
+    v.key(.Enter,mods,.Input(.Action(.Confirm(.Accept))))
+    for command_key in [false,true] {
+        let primary = ui.Mods { cmd: command_key, ctrl: !command_key }
+        v.key(.Char { ch: 'z' },primary,.Input(.Action(.Undo)))
+        v.key(.Char { ch: 'y' },primary,.Input(.Action(.Redo)))
+        v.key(.Char { ch: 'z' },ui.Mods { shift: true, ..primary },.Input(.Action(.Redo)))
+    }
+}
+
+priv fn cover_toolbar(ov: Overlay, bar: Toolbar, space: CoverSpace, mut v: ui.View<CoverMsg>) {
+    let pos = rect(bar.bounds,space)
+    let cw = bar.cell_w.to_f32()*space.sx
+    let ch = bar.cell_h.to_f32()*space.sy
+    let rows = (19+bar.columns-1)/bar.columns
+    let frame = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(0x101c2b,1.0)))
+    let text = ui.Style.plain().with_color(ui.Color.from_rgb(0xffffff,1.0))
+        .with_font(ui.Font.sized(11.0,ui.FACE_MEDIUM))
+    let regular = v.style(text.with_bg(ui.Color.from_rgb(0x101c2b,1.0)))
+    let active = v.style(text.with_bg(ui.Color.from_rgb(0x086998,1.0)))
+    let output = v.style(text.with_bg(ui.Color.from_rgb(0x076951,1.0)))
+    let color = v.style(text.with_bg(ui.Color.from_rgb(0x101c2b,1.0))
+        .with_border(2.0,ui.Color.from_rgb(ov.color,1.0)))
+    v.col("toolbar_position",ui.Box { pad: ui.Insets { left: pos.x, top: pos.y } }) { mut v =>
+        v.col("toolbar",ui.Box { w: .Fixed(pos.w), h: .Fixed(pos.h), style: frame }) { mut v =>
+            for row in 0..rows.to_u64() {
+                v.row_ix(row,ui.Box { w: .Fill, h: .Fixed(ch) }) { mut v =>
+                    for col in 0..bar.columns.to_u64() {
+                        let i = row.to_i64()*bar.columns+col.to_i64()
+                        if i >= 19 { break }
+                        let cmd = command(i)
+                        let st = if cmd == Command.Tool(ov.mode) { active }
+                            else if i >= 16 { output }
+                            else if i == 12 { color }
+                            else { regular }
+                        if (i == 13 && ov.history.is_empty()) || (i == 14 && ov.future.is_empty()) {
+                            v.text_box("unavailable_${i}",label(i,ov.stroke),.Fixed(cw),.Fixed(ch),regular)
+                        } else {
+                            v.button_box("tool_${i}",label(i,ov.stroke),.Fixed(cw),.Fixed(ch),st,.Input(.Action(cmd)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws one frozen monitor with an undimmed selection and an on-window
+/// preview supplied by sync_cover. No native host is needed to declare the view.
+pub fn draw_cover(ov: Overlay, shot: ui.DisplayShot, display_index: u32, image: ui.ImageId, mut v: ui.View<CoverMsg>) {
+    if ov.closed || display_index.to_u64() >= ov.monitors.len() { return }
+    let monitor = ov.monitors[display_index.to_u64()]
+    let w = if v.width() > 0.0 { v.width() } else { shot.width_pt.to_f32() }
+    let h = if v.height() > 0.0 { v.height() } else { shot.height_pt.to_f32() }
+    let space = CoverSpace { pixels: monitor, sx: w/monitor.width().to_f32(), sy: h/monitor.height().to_f32() }
+    let full = ui.Box { w: .Fixed(w), h: .Fixed(h) }
+    v.stack("cover",full) { mut v =>
+        v.image("frozen",ui.Size { w, h },image)
+        if (!ov.history.is_empty() || !ov.pending.is_empty()) &&
+            ov.cover_previews.lookup(display_index) is .Some(p) && p.revision == ov.preview_revision {
+            let pos = rect(p.area,space)
+            v.stack("preview",ui.Box { pad: ui.Insets { left: pos.x, top: pos.y }, ..full }) { mut v =>
+                v.image("marks",ui.Size { w: pos.w, h: pos.h },p.image)
+            }
+        }
+        v.stack("selection",full) { mut v => shade(ov,space,mut v) }
+        if ov.mode is .Select && !(ov.selection.state() is .Ready) {
+            v.stack("magnifier",full) { mut v => lens(ov,space,mut v) }
+        }
+        if ov.toolbar() is .Some(bar) && intersect(bar.bounds,monitor).is_some() {
+            cover_toolbar(ov,bar,space,mut v)
+        }
+    }
+    let bar = ov.toolbar()
+    v.on_input() { move e =>
+        if e.kind is .Down { .. } && bar is .Some(active) {
+            let b = rect(active.bounds,space)
+            if e.x >= b.x && e.x < b.x+b.w && e.y >= b.y && e.y < b.y+b.h { return .Pass }
+        }
+        cover_input(display_index,e)
+    }
+    cover_keys(mut v)
+}

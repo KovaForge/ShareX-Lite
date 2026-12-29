@@ -233,33 +233,93 @@ priv fn mosaic(mut image: ImageBuffer, b: Bounds, size: u64) {
     }
 }
 
-// Sliding sums avoid rescanning the box for each pixel. Reuse one channel
-// of scratch space and round only after both axes have been accumulated.
-priv fn blur(mut image: ImageBuffer, b: Bounds, r: u64) {
-    if r == 0 { return }
-    let w = b.right - b.left
-    let h = b.bottom - b.top
-    let rows: Vec<u32> = Vec.filled(w*h, 0)
-    for k in 0..4 {
-        for y in 0..h {
-            let offset = ((b.top+y)*image.width+b.left)*4+k
-            let sum: u32 = 0
-            for x in 0..std.num.min(r,w) { sum += image.pixels[offset+4*x].to_u32() }
+// RGBA channels travel together in four lanes. Each vertical sum is at
+// most 511*255 and the full box is at most 511*511*255 (size is u8).
+@inline(always)
+priv fn blur_pixel(pixels: [u8], at: u64) -> simd<u32,4> {
+    let rgba = std.bytes.load_u32_le(pixels,at)
+    std.simd.u32x4.from_array([rgba & 255,(rgba >> 8) & 255,(rgba >> 16) & 255,rgba >> 24])
+}
+
+// ceil(2^48/count) gives exact floor division over this range: its error
+// is below 1/count, even at the largest numerator and box size.
+@inline(always)
+priv fn blur_factor(count: u64) -> u64 { ((1u64 << 48)+count-1)/count }
+
+@inline(always)
+priv fn blur_byte(sum: u32, half: u64, factor: u64) -> u32 {
+    (((sum.to_u64()+half)*factor) >> 48).to_u32()
+}
+
+@inline(always)
+priv fn store_blur_pixel(mut pixels: buf<u8>, at: u64, sum: simd<u32,4>, half: u64, factor: u64) {
+    let lanes = std.simd.u32x4.to_array(sum)
+    let rgba = blur_byte(lanes[0],half,factor) |
+        (blur_byte(lanes[1],half,factor) << 8) |
+        (blur_byte(lanes[2],half,factor) << 16) |
+        (blur_byte(lanes[3],half,factor) << 24)
+    std.bytes.store_u32_le(mut pixels,at,rgba)
+}
+
+// Sweep both axes row-major and round once after the full box. The few
+// overwritten rows that can still leave the vertical sum live in a ring.
+priv fn blur(mut image: ImageBuffer, b: Bounds, radius: u8) {
+    if radius == 0 { return }
+    let r = radius.to_u64()
+    let w = b.right-b.left
+    let h = b.bottom-b.top
+    if w == 1 && h == 1 { return }
+    let ring_height = std.num.min(r+1,h)
+    let rows: Vec<u8> = Vec.filled(w*ring_height*4,0)
+    let stride = image.width*4
+    let first = b.top*stride+b.left*4
+    let zero = std.simd.u32x4.splat(0)
+    let columns: Vec<simd<u32,4>> = Vec.filled(w,zero)
+    let center_left = std.num.min(r+1,w)
+    let center_right = std.num.max(center_left,w-std.num.min(r,w))
+    for y in 0..std.num.min(r,h) {
+        let at = first+y*stride
+        for x in 0..w {
+            columns[x] = std.simd.u32x4.wrapping_add(columns[x],blur_pixel(image.pixels,at+4*x))
+        }
+    }
+    for y in 0..h {
+        let slot = (y%ring_height)*w*4
+        if y+r < h && y > r {
+            let incoming = first+(y+r)*stride
             for x in 0..w {
-                if x+r < w { sum += image.pixels[offset+4*(x+r)].to_u32() }
-                if x > r { sum -= image.pixels[offset+4*(x-r-1)].to_u32() }
-                rows[y*w+x] = sum
+                let add = blur_pixel(image.pixels,incoming+4*x)
+                let sub = blur_pixel(rows,slot+4*x)
+                columns[x] = std.simd.u32x4.wrapping_add(columns[x],std.simd.u32x4.wrapping_sub(add,sub))
+            }
+        } else if y+r < h {
+            let incoming = first+(y+r)*stride
+            for x in 0..w {
+                columns[x] = std.simd.u32x4.wrapping_add(columns[x],blur_pixel(image.pixels,incoming+4*x))
+            }
+        } else if y > r {
+            for x in 0..w {
+                columns[x] = std.simd.u32x4.wrapping_sub(columns[x],blur_pixel(rows,slot+4*x))
             }
         }
+        let dst = first+y*stride
+        if y+r+1 < h { rows.copy_from_slice(slot,image.pixels,dst,w*4) }
+        let height = std.num.min(y+r+1,h)-(y-std.num.min(y,r))
+        let full_count = (2*r+1)*height
+        let factor = blur_factor(full_count)
+        let half = full_count/2
+        let sum = zero
+        for x in 0..std.num.min(r,w) { sum = std.simd.u32x4.wrapping_add(sum,columns[x]) }
         for x in 0..w {
-            let cols = std.num.min(x+r+1,w) - (x - std.num.min(x,r))
-            let sum: u64 = 0
-            for y in 0..std.num.min(r,h) { sum += rows[y*w+x].to_u64() }
-            for y in 0..h {
-                if y+r < h { sum += rows[(y+r)*w+x].to_u64() }
-                if y > r { sum -= rows[(y-r-1)*w+x].to_u64() }
-                let count = cols * (std.num.min(y+r+1,h) - (y - std.num.min(y,r)))
-                image.pixels[((b.top+y)*image.width+b.left+x)*4+k] = ((sum + count / 2) / count).to_u8()
+            if x >= center_left && x < center_right {
+                let delta = std.simd.u32x4.wrapping_sub(columns[x+r],columns[x-r-1])
+                sum = std.simd.u32x4.wrapping_add(sum,delta)
+                store_blur_pixel(mut image.pixels.items,dst+4*x,sum,half,factor)
+            } else {
+                if x+r < w { sum = std.simd.u32x4.wrapping_add(sum,columns[x+r]) }
+                if x > r { sum = std.simd.u32x4.wrapping_sub(sum,columns[x-r-1]) }
+                let count = (std.num.min(x+r+1,w)-(x-std.num.min(x,r)))*height
+                store_blur_pixel(mut image.pixels.items,dst+4*x,sum,count/2,blur_factor(count))
             }
         }
     }
@@ -321,7 +381,7 @@ priv fn draw(mut image: ImageBuffer, a: Annotation) {
     let b = bounds(a, image)
     if b.left >= b.right || b.top >= b.bottom { return }
     if a.tool is .Pixelate { return mosaic(mut image, b, std.num.max(1, a.size.to_u64())) }
-    if a.tool is .Blur { return blur(mut image, b, a.size.to_u64()) }
+    if a.tool is .Blur { return blur(mut image, b, a.size) }
     let ink = a.color
     if a.tool is .Highlight { ink.a = ink.a / 2 }
     if a.tool is .Rect && !a.filled { return draw_hollow_rect(mut image, a, b, ink) }
@@ -340,11 +400,16 @@ priv fn draw(mut image: ImageBuffer, a: Annotation) {
     }
 }
 
-pub fn AnnotationDoc.render_into(doc: AnnotationDoc, mut image: ImageBuffer) {
+/// Renders ordered marks onto a valid RGBA buffer without creating undo entries.
+pub fn render_marks_into(marks: [Annotation], mut image: ImageBuffer) {
     let len = image.pixels.len()
     if image.width == 0 || len%4 != 0 || len/4/image.width != image.height ||
         len/4%image.width != 0 { return }
-    for item in doc.items { draw(mut image, item) }
+    for item in marks { draw(mut image, item) }
+}
+
+pub fn AnnotationDoc.render_into(doc: AnnotationDoc, mut image: ImageBuffer) {
+    render_marks_into(doc.items, mut image)
 }
 
 pub fn AnnotationDoc.render(doc: AnnotationDoc, base: ImageBuffer) -> ImageBuffer {

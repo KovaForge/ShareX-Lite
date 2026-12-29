@@ -336,6 +336,7 @@ pub fn curl_program() -> str {
 
 priv fn curl_args() -> Vec<str> {
     [
+        "--disable",
         "--silent",
         "--show-error",
         "--max-redirs", "0",
@@ -348,20 +349,39 @@ priv fn curl_args() -> Vec<str> {
     ]
 }
 
-priv fn sanitize_body(raw: str) -> str {
-    let kept: Vec<str> = []
-    for line in raw.lines() {
-        let lower = std.text.ascii_lower_str(line.trim())
-        if !lower.starts_with("authorization:") && !lower.starts_with("x-amz-security-token:") {
-            kept.push(line.clone())
-        }
+priv fn is_s3_secret_env_key(key: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        let k = std.text.ascii_lower_str(key)
+        k == "sharex_s3_access_key_id" || k == "sharex_s3_secret_access_key" || k == "sharex_s3_session_token"
+    } else {
+        key == "SHAREX_S3_ACCESS_KEY_ID" || key == "SHAREX_S3_SECRET_ACCESS_KEY" || key == "SHAREX_S3_SESSION_TOKEN"
     }
-    let joined = std.text.join(kept, "\n").trim()
-    if joined.len() <= 1024 {
-        return joined
+}
+
+priv fn filter_curl_env(entries: Vec<str>, case_insensitive: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries {
+        if entry.contains("\0") { continue }
+        let eq = std.text.find_byte_in(entry, 0, entry.len(), 61u8)
+        if eq == 0 || eq >= entry.len() { continue }
+        let key = entry[0..eq]
+        if is_s3_secret_env_key(key, case_insensitive) { continue }
+        out.push(entry.clone())
     }
-    let end = joined.floor_char_boundary(1024)
-    joined[0..end].clone()
+    move out
+}
+
+/// Builds a sanitized child environment for `curl`, omitting ambient S3 credentials.
+pub fn sanitized_curl_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        entries.push("$k=$v")
+    }
+    filter_curl_env(entries, std.os.target() is .Windows)
+}
+
+priv fn http_status_diagnostic(code: u16) -> str {
+    "S3 upload rejected with HTTP $code"
 }
 
 priv fn parse_curl_response(stdout: str, public_url: str) -> Result<UploadResult, UploadError> {
@@ -374,7 +394,6 @@ priv fn parse_curl_response(stdout: str, public_url: str) -> Result<UploadResult
             found = true
         }
     }
-    let body = if found { trimmed[0..split_pos].clone() } else { "" }
     let code_str = if found { trimmed[split_pos + 1..trimmed.len()].trim() } else { trimmed }
     let code = std.num.parse_u64(code_str) ?? return .Err(.InvalidResponse { detail: "missing HTTP status code" })
     if code < 100 || code > 599 {
@@ -383,15 +402,18 @@ priv fn parse_curl_response(stdout: str, public_url: str) -> Result<UploadResult
     if code >= 200 && code <= 299 {
         .Ok(UploadResult { public_url: public_url.clone(), status_code: code.to_u16() })
     } else {
-        .Err(.HttpStatus { code: code.to_u16(), body: sanitize_body(body) })
+        // Never echo raw HTTP response bodies (XML/JSON may contain credentials or tokens).
+        let status = code.to_u16()
+        .Err(.HttpStatus { code: status, body: http_status_diagnostic(status) })
     }
 }
 
-priv fn run_curl_upload(signed: SignedPut, file_path: str) -> Result<UploadResult, UploadError> needs { std.sys.Process } {
+priv fn run_curl_upload_with_env(signed: SignedPut, file_path: str, curl_env: Vec<str>) -> Result<UploadResult, UploadError> needs { std.sys.Process } {
     let cfg = build_curl_config(signed, file_path)?
     let public_url = signed.destination.public_url.clone()
     let cmd = std.sys.command(curl_program())
     cmd.args = curl_args()
+    cmd.env = .Some(filter_curl_env(curl_env, std.os.target() is .Windows))
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed to spawn curl ($kind at $path)" })
     }
@@ -407,21 +429,29 @@ priv fn run_curl_upload(signed: SignedPut, file_path: str) -> Result<UploadResul
         std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed waiting for curl ($kind at $path)" })
     }
     if !(output.status is .Code { code: 0 }) {
-        let stderr = sanitize_body(output.stderr)
-        let detail = if stderr.is_empty() { "curl exited abnormally" } else { stderr }
+        let detail = match output.status {
+            .Code { code } => "curl exited with status $code",
+            .Signal { number } => "curl terminated by signal $number",
+            _ => "curl exited abnormally",
+        }
         return .Err(.Process { detail })
     }
     parse_curl_response(output.stdout, public_url)
 }
 
-/// Signs and uploads the file at `file_path` to S3 using system `curl` (OS TLS).
-pub fn upload_file(
+priv fn run_curl_upload(signed: SignedPut, file_path: str) -> Result<UploadResult, UploadError> needs { std.sys.Env, std.sys.Process } {
+    run_curl_upload_with_env(signed, file_path, sanitized_curl_env())
+}
+
+/// Signs and uploads `file_path` to S3 using a pre-snapshotted child environment (safe on worker threads).
+pub fn upload_file_with_env(
     config: Config,
     object_name: str,
     content_type: str,
     file_path: str,
     creds: Credentials,
     amz_date: str,
+    curl_env: Vec<str>,
 ) -> Result<UploadResult, UploadError> needs { std.sys.Fs, std.sys.Process } {
     if file_path.is_empty() || file_path.contains("\r") || file_path.contains("\n") || file_path.contains("\0") {
         return .Err(.InvalidConfig { detail: "invalid upload file path" })
@@ -433,7 +463,19 @@ pub fn upload_file(
         .Ok(s) => s,
         .Err(error) => return .Err(.Sign { error }),
     }
-    run_curl_upload(signed, file_path)
+    run_curl_upload_with_env(signed, file_path, curl_env)
+}
+
+/// Signs and uploads the file at `file_path` to S3 using system `curl` (OS TLS).
+pub fn upload_file(
+    config: Config,
+    object_name: str,
+    content_type: str,
+    file_path: str,
+    creds: Credentials,
+    amz_date: str,
+) -> Result<UploadResult, UploadError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    upload_file_with_env(config, object_name, content_type, file_path, creds, amz_date, sanitized_curl_env())
 }
 
 priv fn temp_upload_path() -> str needs { std.sys.Clock, std.sys.Env } {

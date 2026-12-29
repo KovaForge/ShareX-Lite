@@ -227,3 +227,138 @@ test "live ffmpeg smoke test produces non-empty MP4 and palette GIF" {
         assert !std.sys.Fs.exists(cancel_path)?
     }
 }
+
+priv fn sh_available() -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows { return false }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "exit 0"]
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out.is_some()
+}
+
+test "cancel and failed capture preserve pre-existing output and remove staged partial" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !sh_available() { return }
+        let dir = std.r#test.TempDir.with_prefix("sxl-rec-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let existing = dir.join("existing.mp4")?
+        std.sys.write_text(existing, "keep-me")?
+
+        // (a) Cancelling when output_path already exists must not delete or alter it.
+        let cancel_plan = Plan {
+            capture: Command { program: "sh", args: ["-c", "printf partial > \"$1\"; sleep 5", "sh", existing.clone()] },
+            after_stop: [],
+            temporary: [],
+            output_path: existing.clone(),
+        }
+        let s1 = start(cancel_plan)?
+        let stage1 = s1.stage_dir.clone()
+        cancel(move s1)?
+        assert std.sys.Fs.exists(existing)?
+        assert std.sys.Fs.read_text(existing)? == "keep-me"
+        assert !std.sys.Fs.exists(stage1)?
+
+        // (b) Failed MP4 capture cleans up its own partial staged file and leaves existing output intact.
+        let fail_plan = Plan {
+            capture: Command { program: "sh", args: ["-c", "printf partial > \"$1\"; echo boom >&2; exit 1", "sh", existing.clone()] },
+            after_stop: [],
+            temporary: [],
+            output_path: existing.clone(),
+        }
+        let s2 = start(fail_plan)?
+        let stage2 = s2.stage_dir.clone()
+        match stop(move s2) {
+            .Err(.Process { detail }) => assert detail.contains("boom"),
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists(existing)?
+        assert std.sys.Fs.read_text(existing)? == "keep-me"
+        assert !std.sys.Fs.exists(stage2)?
+
+        // (c) Failed MP4 capture with absent output_path leaves no partial file anywhere.
+        let absent = dir.join("absent.mp4")?
+        let fail_absent = Plan {
+            capture: Command { program: "sh", args: ["-c", "printf partial > \"$1\"; exit 1", "sh", absent.clone()] },
+            after_stop: [],
+            temporary: [],
+            output_path: absent.clone(),
+        }
+        let s3 = start(fail_absent)?
+        let stage3 = s3.stage_dir.clone()
+        assert stop(move s3) is .Err(.Process { detail: _ })
+        assert !std.sys.Fs.exists(absent)?
+        assert !std.sys.Fs.exists(stage3)?
+    }
+}
+
+test "successful publish avoids overwriting an existing file" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !sh_available() { return }
+        let dir = std.r#test.TempDir.with_prefix("sxl-rec-pub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let existing = dir.join("clip.mp4")?
+        std.sys.write_text(existing, "original-user-file")?
+
+        let p = Plan {
+            capture: Command { program: "sh", args: ["-c", "printf new-video > \"$1\"", "sh", existing.clone()] },
+            after_stop: [],
+            temporary: [],
+            output_path: existing.clone(),
+        }
+        let s = start(p)?
+        let stage = s.stage_dir.clone()
+        let out = stop(move s)?
+        assert out.path != existing
+        assert out.path.ends_with("clip_1.mp4")
+        assert std.sys.Fs.read_text(existing)? == "original-user-file"
+        assert std.sys.Fs.read_text(out.path)? == "new-video"
+        assert !std.sys.Fs.exists(stage)?
+    }
+}
+
+test "high-volume stderr does not deadlock and stop timeout aborts cleanly" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !sh_available() { return }
+        let dir = std.r#test.TempDir.with_prefix("sxl-rec-pipe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Write >256 KiB to stderr (well above POSIX 64 KiB pipe buffer) without deadlocking.
+        let noisy_out = dir.join("noisy.mp4")?
+        let noisy_plan = Plan {
+            capture: Command {
+                program: "sh",
+                args: ["-c", "i=0; while [ $$i -lt 4096 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2; i=$$((i+1)); done; printf ok > \"$$1\"", "sh", noisy_out.clone()],
+            },
+            after_stop: [],
+            temporary: [],
+            output_path: noisy_out.clone(),
+        }
+        let s_noisy = start(noisy_plan)?
+        let noisy_stage = s_noisy.stage_dir.clone()
+        let out = stop(move s_noisy)?
+        assert out.path == noisy_out && out.byte_size == 2
+        assert !std.sys.Fs.exists(noisy_stage)?
+
+        // Capture that ignores stdin "q\n" must hit the bounded stop deadline and be aborted.
+        let stuck_out = dir.join("stuck.mp4")?
+        let stuck_plan = Plan {
+            capture: Command {
+                program: "sh",
+                args: ["-c", "printf partial > \"$1\"; sleep 10", "sh", stuck_out.clone()],
+            },
+            after_stop: [],
+            temporary: [],
+            output_path: stuck_out.clone(),
+        }
+        let s_stuck = start(stuck_plan)?
+        let stuck_stage = s_stuck.stage_dir.clone()
+        match stop_with_timeout(move s_stuck, 150_000_000u64) {
+            .Err(.Process { detail }) => assert detail.contains("timed out"),
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(stuck_out)?
+        assert !std.sys.Fs.exists(stuck_stage)?
+    }
+}

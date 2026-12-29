@@ -1,20 +1,36 @@
 namespace recording
 
-// Stage 3 performance note (Performance Gate):
-// - Windows DesktopDuplication (`ddagrab`) paired with `Nvenc` currently forces
-//   a GPU -> CPU -> GPU round-trip via `hwdownload,format=bgra,format=yuv420p`;
-//   revisit zero-copy D3D11/CUDA surface handoff before live benchmarking.
-// - Wayland capture records an intermediate lossless `ffv1` `.mkv` temp file
-//   before transcoding MP4; track disk write bandwidth and stop latency.
+// Stage 3 performance design:
+// - Wayland MP4 encodes directly in `wf-recorder` using DMA-BUF zero-copy for
+//   VAAPI (`scale_vaapi=format=nv12`) and `-p preset=veryfast` for `libx264`.
+// - Windows DesktopDuplication (`ddagrab`) + `Nvenc` keeps D3D11/CUDA surfaces
+//   on GPU with no PCIe `hwdownload` round-trip.
+// - Software `libx264` uses `-preset veryfast` to hold real-time 1080p60.
 
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum Target { X11, Wayland, Windows, DesktopDuplication, MacOS }
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum Encoder { Software, Vaapi, VideoToolbox, Nvenc }
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum Format { Mp4, Gif }
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum PlanError { InvalidRegion, InvalidFps, InvalidQuality, InvalidOutput, InvalidSource, Unsupported }
+
+/// Errors returned by the live `ActiveSession` recording controller.
+@derive(std.Eq, std.Show)
+pub enum RecError {
+    Plan { error: PlanError }
+    Io { detail: str }
+    Process { detail: str }
+    MissingOutput { path: str }
+}
+
+/// Completed recording artifact metadata.
+@derive(std.Eq, std.Show)
+pub struct RecordingOutput {
+    pub path: str
+    pub byte_size: u64
+}
 
 @derive(Copy)
 pub struct Region {
@@ -50,6 +66,7 @@ pub struct Plan {
     pub after_stop: Vec<Command>
     // Use an exclusive working location with absent files (-n). Clean up only owned files.
     pub temporary: Vec<str>
+    pub output_path: str = ""
 }
 
 pub fn even_region(r: Region) -> Result<Region, PlanError> {
@@ -107,7 +124,10 @@ priv fn input(mut args: Vec<str>, c: Config, r: Region) -> str {
         .DesktopDuplication => {
             pair(mut args, "-f", "lavfi")
             pair(mut args, "-i", "ddagrab=output_idx=${c.screen}:framerate=${c.fps}:video_size=$size:offset_x=${r.x}:offset_y=${r.y}")
-            filter = "hwdownload,format=bgra,"
+            // Keep D3D11/CUDA surfaces on GPU for NVENC; only download to CPU for software/GIF.
+            if !(c.encoder is .Nvenc) || c.format is .Gif {
+                filter = "hwdownload,format=bgra,"
+            }
         },
         .MacOS => {
             pair(mut args, "-f", "avfoundation")
@@ -144,12 +164,17 @@ priv fn mp4(mut args: Vec<str>, c: Config, filter: str) {
         pair(mut args, "-vf", "${filter}format=nv12,hwupload")
         pair(mut args, "-c:v", "h264_vaapi")
         pair(mut args, "-qp", "${c.crf}")
+    } else if c.target is .DesktopDuplication && c.encoder is .Nvenc {
+        // Keep D3D11/CUDA surface on GPU without PCIe readback.
+        pair(mut args, "-c:v", "h264_nvenc")
+        pair(mut args, "-cq", "${c.crf}")
     } else {
         pair(mut args, "-vf", "${filter}format=yuv420p")
         pair(mut args, "-pix_fmt", "yuv420p")
         match c.encoder {
             .Software => {
                 pair(mut args, "-c:v", "libx264")
+                pair(mut args, "-preset", "veryfast")
                 pair(mut args, "-crf", "${c.crf}")
             },
             .Nvenc => {
@@ -168,7 +193,8 @@ priv fn mp4(mut args: Vec<str>, c: Config, filter: str) {
     args.push(c.output.clone())
 }
 
-// Run argv directly. Replay one lossless recording for both GIF passes.
+// Run argv directly. Wayland MP4 encodes directly in wf-recorder (zero-copy DMA-BUF
+// for VAAPI, veryfast x264 for software). GIF replays one lossless recording for both passes.
 pub fn plan(c: Config) -> Result<Plan, PlanError> {
     let r = validate(c)?
     let raw = "${c.output}.capture.mkv"
@@ -178,13 +204,31 @@ pub fn plan(c: Config) -> Result<Plan, PlanError> {
     let steps: Vec<Command> = []
     let files: Vec<str> = []
     let capture = if c.target is .Wayland {
-        let wf: Vec<str> = ["-g", "${r.x},${r.y} ${r.width}x${r.height}", "-r", "${c.fps}", "-c", "ffv1"]
+        let wf: Vec<str> = ["-g", "${r.x},${r.y} ${r.width}x${r.height}", "-r", "${c.fps}"]
         if !c.audio.is_empty() { wf.push("--audio=${c.audio}") }
-        pair(mut wf, "-f", raw)
-        if c.format is .Mp4 {
-            pair(mut args, "-i", raw)
-            mp4(mut args, c, "")
-            steps.push(Command { args: move args })
+        if c.format is .Gif {
+            pair(mut wf, "-c", "ffv1")
+            pair(mut wf, "-f", raw)
+        } else {
+            match c.encoder {
+                .Vaapi => {
+                    pair(mut wf, "-c", "h264_vaapi")
+                    pair(mut wf, "-d", c.device)
+                    pair(mut wf, "-F", "scale_vaapi=format=nv12")
+                    pair(mut wf, "-p", "qp=${c.crf}")
+                },
+                .Software => {
+                    pair(mut wf, "-c", "libx264")
+                    pair(mut wf, "-p", "preset=veryfast")
+                    pair(mut wf, "-p", "crf=${c.crf}")
+                },
+                .Nvenc => {
+                    pair(mut wf, "-c", "h264_nvenc")
+                    pair(mut wf, "-p", "cq=${c.crf}")
+                },
+                .VideoToolbox => return .Err(.Unsupported),
+            }
+            pair(mut wf, "-f", c.output)
         }
         Command { program: "wf-recorder", args: move wf }
     } else {
@@ -196,11 +240,171 @@ pub fn plan(c: Config) -> Result<Plan, PlanError> {
         } else { mp4(mut args, c, filter) }
         Command { args: move args }
     }
-    if c.target is .Wayland || c.format is .Gif { files.push(raw.clone()) }
     if c.format is .Gif {
+        files.push(raw.clone())
         files.push(palette.clone())
         steps.push(Command { args: ["-n", "-i", raw.clone(), "-vf", "palettegen", "-frames:v", "1", "-update", "1", palette.clone()] })
         steps.push(Command { args: ["-n", "-i", raw.clone(), "-i", palette.clone(), "-filter_complex", "[0:v][1:v]paletteuse", "-loop", "0", c.output.clone()] })
     }
-    .Ok(Plan { capture: move capture, after_stop: move steps, temporary: move files })
+    .Ok(Plan { capture: move capture, after_stop: move steps, temporary: move files, output_path: c.output.clone() })
+}
+
+/// Live recording child process handle managed by `start`, `stop`, and `cancel`.
+pub struct ActiveSession {
+    priv plan: Plan
+    priv child: std.sys.IoChild
+    priv running: bool
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return true,
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    true
+}
+
+priv fn cleanup_files(files: Vec<str>) needs { std.sys.Fs } {
+    for path in files {
+        let _ = remove_quiet(path)
+    }
+}
+
+priv fn resolve_output_path(p: Plan) -> Result<str, RecError> {
+    if !p.output_path.is_empty() {
+        return .Ok(p.output_path.clone())
+    }
+    if !p.after_stop.is_empty() {
+        let last_step = p.after_stop[p.after_stop.len() - 1]
+        if !last_step.args.is_empty() {
+            let candidate = last_step.args[last_step.args.len() - 1].clone()
+            if !candidate.is_empty() { return .Ok(move candidate) }
+        }
+    }
+    if !p.capture.args.is_empty() {
+        let candidate = p.capture.args[p.capture.args.len() - 1].clone()
+        if !candidate.is_empty() { return .Ok(move candidate) }
+    }
+    .Err(.Plan { error: .InvalidOutput })
+}
+
+/// Spawns the recording capture command defined by `p` with piped stdin for graceful stop.
+pub fn start(p: Plan) -> Result<ActiveSession, RecError> needs { std.sys.Process } {
+    if p.capture.program.is_empty() || p.capture.args.is_empty() {
+        return .Err(.Plan { error: .InvalidSource })
+    }
+    let _ = resolve_output_path(p)?
+    let cmd = std.sys.command(p.capture.program)
+    cmd.args = p.capture.args.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed to start '$path' ($kind)" })
+    }
+    .Ok(ActiveSession { plan: p.clone(), child: move child, running: true })
+}
+
+/// Checks whether the underlying capture process is still running, updating cached state.
+pub fn ActiveSession.is_running(mut s: ActiveSession) -> bool {
+    if !s.running {
+        return false
+    }
+    match try s.child.try_wait() {
+        .Ok(.Some(_)) => {
+            s.running = false
+            false
+        },
+        .Ok(.None) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn stop_wf_recorder(mut child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid > 0 {
+        let sig_cmd = std.sys.command("kill")
+        sig_cmd.args = ["-INT", "$pid"]
+        let _ = std.sys.Process.run(sig_cmd) catch {
+            std.sys.IoError { kind: _, path: _ } => return,
+            std.sys.Nonzero { output: _ } => return,
+        }
+    }
+}
+
+/// Gracefully stops the active recording, runs any post-stop steps (such as GIF palette
+/// generation), removes temporary files, and returns the final artifact path and byte size.
+pub fn stop(move session: ActiveSession) -> Result<RecordingOutput, RecError> needs { std.sys.Fs, std.sys.Process } {
+    let out_path = match resolve_output_path(session.plan) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.IoChild.abort(move session.child)
+            cleanup_files(session.plan.temporary)
+            return .Err(move err)
+        },
+    }
+    let is_wf = session.plan.capture.program == "wf-recorder"
+    let child = session.child
+    if is_wf {
+        stop_wf_recorder(mut child)
+    } else {
+        let write_res: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str("q\n"))
+        if write_res is .Err(e) && !(e.kind is .BrokenPipe) {
+            std.sys.IoChild.abort(move child)
+            cleanup_files(session.plan.temporary)
+            return .Err(.Process { detail: "failed sending stop signal (${e.kind})" })
+        }
+        child.close_stdin()
+    }
+    let output = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, path } => {
+            cleanup_files(session.plan.temporary)
+            return .Err(.Process { detail: "failed waiting for capture process ($kind at $path)" })
+        }
+    }
+    let ok_exit = match output.status {
+        .Code { code: 0 } => true,
+        .Signal { number: 2 } => is_wf,
+        .Code { code: 130 } => is_wf,
+        _ => false,
+    }
+    if !ok_exit {
+        cleanup_files(session.plan.temporary)
+        let detail = if output.stderr.trim().is_empty() { "capture process exited abnormally" } else { output.stderr.trim() }
+        return .Err(.Process { detail })
+    }
+    for step in session.plan.after_stop {
+        let cmd = std.sys.command(step.program)
+        cmd.args = step.args.clone()
+        std.sys.Process.run(cmd) catch {
+            std.sys.IoError { kind, path } => {
+                cleanup_files(session.plan.temporary)
+                let _ = remove_quiet(out_path)
+                return .Err(.Process { detail: "post-stop step failed ($kind at $path)" })
+            }
+            std.sys.Nonzero { output: step_out } => {
+                cleanup_files(session.plan.temporary)
+                let _ = remove_quiet(out_path)
+                let detail = if step_out.stderr.trim().is_empty() { "post-stop step exited nonzero" } else { step_out.stderr.trim() }
+                return .Err(.Process { detail })
+            }
+        }
+    }
+    cleanup_files(session.plan.temporary)
+    let st = std.sys.Fs.stat(out_path) catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.MissingOutput { path: move out_path })
+    }
+    if st.len == 0 {
+        return .Err(.MissingOutput { path: move out_path })
+    }
+    .Ok(RecordingOutput { path: move out_path, byte_size: st.len })
+}
+
+/// Terminates the active capture process and deletes any temporary or partial output files.
+pub fn cancel(move session: ActiveSession) -> Result<(), RecError> needs { std.sys.Fs, std.sys.Process } {
+    let out_path = session.plan.output_path
+    std.sys.IoChild.abort(move session.child)
+    cleanup_files(session.plan.temporary)
+    if !remove_quiet(out_path) {
+        return .Err(.Io { detail: "failed to remove partial output '$out_path'" })
+    }
+    .Ok(())
 }

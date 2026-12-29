@@ -1,24 +1,46 @@
 namespace scrolling
 
+@derive(std.Eq, std.Show)
 pub struct Frame {
     pub width: u64
     pub height: u64
     pub pixels: Vec<u8>
 }
 
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub enum StitchError { Empty, InvalidFrame, SizeMismatch, NoOverlap, InvalidOptions }
 
-@derive(Copy)
+@derive(Copy, std.Eq, std.Show)
 pub struct Options {
     pub min_overlap: u64 = 1
     // Maximum mean absolute channel difference on any matched row.
     pub tolerance: u8 = 0
 }
 
+/// Configuration for a live callback-driven scrolling capture loop.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScrollConfig {
+    pub max_frames: u64 = 16
+    pub wheel_notches: i32 = 3
+    pub stitch: Options = Options {}
+}
+
+/// Errors produced by `capture_loop`.
+@derive(std.Eq, std.Show)
+pub enum ScrollCaptureError {
+    InvalidConfig
+    GrabFailed { detail: str }
+    ScrollFailed { detail: str }
+    Stitch { error: StitchError }
+}
+
 priv fn valid(f: Frame) -> bool {
     f.width > 0 && f.height > 0 && f.pixels.len() % 4 == 0 &&
         f.pixels.len() / 4 / f.width == f.height && f.pixels.len() / 4 % f.width == 0
+}
+
+priv fn frames_equal(a: Frame, b: Frame) -> bool {
+    a.width == b.width && a.height == b.height && a.pixels == b.pixels
 }
 
 // Precompute 64-bit FNV-1a hash per row for O(W*H) exact-match rejection.
@@ -42,30 +64,36 @@ priv fn frame_row_hashes(f: Frame) -> Vec<u64> {
     move hashes
 }
 
-// Sparse sample lower bound: if sampled byte diffs alone exceed limit, full SAD must too.
-priv fn sparse_rejects(a: Frame, y: u64, b: Frame, z: u64, limit: u64) -> bool {
-    let stride = a.width * 4
-    if stride <= 32 { return false }
-    let step = stride / 16
-    let off_a = y * stride
-    let off_b = z * stride
-    let sum: u64 = 0
-    let i: u64 = 0
-    while i < stride {
-        let p = a.pixels[off_a + i]
-        let q = b.pixels[off_b + i]
-        sum += (if p > q { p - q } else { q - p }).to_u64()
-        if sum > limit { return true }
-        i += step
+// Exact per-row byte sum for triangle-inequality rejection when tolerance > 0:
+// |sum(row_a) - sum(row_b)| <= sum(|a[i] - b[i]|) = SAD(row_a, row_b).
+priv fn row_sum(f: Frame, y: u64) -> u64 {
+    let stride = f.width * 4
+    let base = y * stride
+    let total: u64 = 0
+    for i in 0..stride {
+        total += f.pixels[base + i].to_u64()
     }
-    false
+    total
+}
+
+priv fn frame_row_sums(f: Frame) -> Vec<u64> {
+    let sums: Vec<u64> = Vec.with_capacity(f.height)
+    for y in 0..f.height {
+        sums.push(row_sum(f, y))
+    }
+    move sums
+}
+
+// Exact O(1) lower bound via the triangle inequality. If true, SAD > limit is guaranteed.
+priv fn row_sum_rejects(sum_a: u64, sum_b: u64, limit: u64) -> bool {
+    let diff = if sum_a > sum_b { sum_a - sum_b } else { sum_b - sum_a }
+    diff > limit
 }
 
 // Reject a candidate as soon as its row budget is exhausted.
 priv fn sad(a: Frame, y: u64, b: Frame, z: u64, tolerance: u8) -> Option<u64> {
     let stride = a.width * 4
     let limit = stride * tolerance.to_u64()
-    if tolerance > 0 && sparse_rejects(a, y, b, z, limit) { return .None }
     let off_a = y * stride
     let off_b = z * stride
     let sum: u64 = 0
@@ -80,9 +108,9 @@ priv fn sad(a: Frame, y: u64, b: Frame, z: u64, tolerance: u8) -> Option<u64> {
 
 priv fn overlap(
     a: Frame,
-    hashes_a: Vec<u64>,
+    sig_a: Vec<u64>,
     b: Frame,
-    hashes_b: Vec<u64>,
+    sig_b: Vec<u64>,
     top: u64,
     end: u64,
     options: Options,
@@ -90,13 +118,19 @@ priv fn overlap(
     let n = end - top - 1
     let best: u64 = 0
     let score = std.u64.MAX
+    let limit = a.width * 4 * options.tolerance.to_u64()
+    let use_hash = options.tolerance == 0
     while n >= options.min_overlap {
         let total: u64 = 0
         let i: u64 = 0
         while i < n {
             let ra = end - n + i
             let rb = top + i
-            if options.tolerance == 0 && hashes_a[ra] != hashes_b[rb] { break }
+            if use_hash {
+                if sig_a[ra] != sig_b[rb] { break }
+            } else if row_sum_rejects(sig_a[ra], sig_b[rb], limit) {
+                break
+            }
             let .Some(delta) = sad(a, ra, b, rb, options.tolerance) else { break }
             total += delta
             i += 1
@@ -147,14 +181,21 @@ pub fn stitch_with(frames: Vec<Frame>, options: Options) -> Result<Frame, Stitch
     }
     if count == 1 { return .Ok(frames[0].clone()) }
     let end = h - footer
-    let all_hashes: Vec<Vec<u64>> = Vec.with_capacity(count)
-    for i in 0..count {
-        all_hashes.push(frame_row_hashes(frames[i]))
+    // Compute FNV-1a hashes only for exact mode; use triangle-inequality row sums for tolerant mode.
+    let all_sigs: Vec<Vec<u64>> = Vec.with_capacity(count)
+    if options.tolerance == 0 {
+        for i in 0..count {
+            all_sigs.push(frame_row_hashes(frames[i]))
+        }
+    } else {
+        for i in 0..count {
+            all_sigs.push(frame_row_sums(frames[i]))
+        }
     }
     let overlaps: Vec<u64> = Vec.with_capacity(count - 1)
     let total_height = end + (h - end)
     for i in 1..count {
-        let n = overlap(frames[i-1], all_hashes[i-1], frames[i], all_hashes[i], top, end, options)
+        let n = overlap(frames[i-1], all_sigs[i-1], frames[i], all_sigs[i], top, end, options)
         if n == 0 { return .Err(.NoOverlap) }
         overlaps.push(n)
         total_height += end - (top + n)
@@ -166,4 +207,45 @@ pub fn stitch_with(frames: Vec<Frame>, options: Options) -> Result<Frame, Stitch
     }
     append_rows(mut out, frames[count-1], end, h)
     .Ok(move out)
+}
+
+/// Captures frames in a loop using caller-supplied `grab` and `scroll` callbacks,
+/// stopping early when consecutive frames match (end of scroll) or at `config.max_frames`.
+pub fn capture_loop(
+    config: ScrollConfig,
+    grab: || -> Result<Frame, str>,
+    scroll: |i32| -> Result<(), str>,
+) -> Result<Frame, ScrollCaptureError> {
+    if config.max_frames == 0 || config.wheel_notches == 0 || config.stitch.min_overlap == 0 {
+        return .Err(.InvalidConfig)
+    }
+    let first = match grab() {
+        .Ok(f) => f
+        .Err(detail) => return .Err(.GrabFailed { detail: move detail })
+    }
+    if !valid(first) {
+        return .Err(.Stitch { error: .InvalidFrame })
+    }
+    let frames: Vec<Frame> = [move first]
+    while frames.len() < config.max_frames {
+        match scroll(config.wheel_notches) {
+            .Ok(()) => {},
+            .Err(detail) => return .Err(.ScrollFailed { detail: move detail }),
+        }
+        let next = match grab() {
+            .Ok(f) => f
+            .Err(detail) => return .Err(.GrabFailed { detail: move detail })
+        }
+        if !valid(next) {
+            return .Err(.Stitch { error: .InvalidFrame })
+        }
+        if frames_equal(frames[frames.len() - 1], next) {
+            break
+        }
+        frames.push(move next)
+    }
+    match stitch_with(frames, config.stitch) {
+        .Ok(out) => .Ok(move out)
+        .Err(error) => .Err(.Stitch { error })
+    }
 }

@@ -65,3 +65,23 @@ test "macOS F13 fallback and distinct modifier layouts" {
     assert a.keycode == 0 && a.carbon == 0x900 && a.cg_event == 0x180000
     assert macos(parse("F1")?).keycode == 122
 }
+
+test "portal_entries and action_from_id round trip stable IDs" {
+    let b = defaults()
+    let entries = portal_entries(b)
+    assert entries.len() == 3
+    assert entries[0].id == "region-capture"
+    assert entries[0].trigger == "Print"
+    assert !entries[0].description.is_empty()
+    assert entries[1].id == "scrolling-capture"
+    assert entries[1].trigger == "CTRL+SHIFT+Print"
+    assert entries[2].id == "video-recording"
+    assert entries[2].trigger == "SHIFT+Print"
+
+    assert action_from_id("region-capture") == .Some(.RegionCapture)
+    assert action_from_id("scrolling-capture") == .Some(.ScrollingCapture)
+    assert action_from_id("video-recording") == .Some(.VideoRecording)
+    assert action_from_id("unknown") == .None
+    assert action_from_id("") == .None
+    assert action_from_id("REGION-CAPTURE") == .None
+}

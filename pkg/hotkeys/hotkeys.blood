@@ -148,14 +148,57 @@ pub fn wayland(c: Chord) -> str {
     if prefix.is_empty() { c.symbol.clone() } else { "$prefix+${c.symbol}" }
 }
 
-// The adapter registers these IDs with Hyprland's global shortcuts protocol.
-pub fn hyprland(c: Chord, action: Action) -> str {
-    let prefix = modifiers(c,["CTRL","ALT","SHIFT","SUPER"],"")
-    let id = match action {
+/// Stable XDG Desktop Portal GlobalShortcuts entry for one binding.
+pub struct PortalEntry {
+    pub id: str
+    pub trigger: str
+    pub description: str
+}
+
+/// Returns the stable portal/compositor shortcut identifier for `action`.
+priv fn action_id(action: Action) -> str {
+    match action {
         .RegionCapture => "region-capture",
         .ScrollingCapture => "scrolling-capture",
         .VideoRecording => "video-recording",
     }
+}
+
+/// Resolves a stable shortcut identifier back to its `Action`.
+pub fn action_from_id(id: str) -> Option<Action> {
+    match id {
+        "region-capture" => .Some(.RegionCapture),
+        "scrolling-capture" => .Some(.ScrollingCapture),
+        "video-recording" => .Some(.VideoRecording),
+        _ => .None,
+    }
+}
+
+/// Builds the XDG Desktop Portal GlobalShortcuts entries for all three default actions.
+pub fn portal_entries(b: Bindings) -> Vec<PortalEntry> {
+    [
+        PortalEntry {
+            id: action_id(.RegionCapture),
+            trigger: wayland(b.capture),
+            description: "Region capture",
+        },
+        PortalEntry {
+            id: action_id(.ScrollingCapture),
+            trigger: wayland(b.scrolling),
+            description: "Scrolling capture",
+        },
+        PortalEntry {
+            id: action_id(.VideoRecording),
+            trigger: wayland(b.recording),
+            description: "Start or stop video recording",
+        },
+    ]
+}
+
+// The adapter registers these IDs with Hyprland's global shortcuts protocol.
+pub fn hyprland(c: Chord, action: Action) -> str {
+    let prefix = modifiers(c,["CTRL","ALT","SHIFT","SUPER"],"")
+    let id = action_id(action)
     "bind = $prefix, ${c.symbol}, global, sharex-lite:$id"
 }
 

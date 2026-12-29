@@ -97,3 +97,38 @@ test "init_add_list_search_delete_and_count" {
         assert count(db_path)? == 2
     }
 }
+
+test "update_remote_url_updates_existing_and_returns_false_for_missing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sxl-history-url")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("history.db")?
+
+        init(db_path)?
+        let id1 = add(db_path, NewEntry {
+            created_at: 100,
+            kind: .Region,
+            file_path: "/captures/shot.png",
+            width: 640,
+            height: 480,
+            byte_size: 1024,
+            remote_url: "",
+        })?
+
+        assert update_remote_url(db_path, id1, "https://cdn.example.test/shot.png")?
+        let rows = list(db_path, 10)?
+        assert rows.len() == 1
+        assert rows[0].remote_url == "https://cdn.example.test/shot.png"
+
+        assert update_remote_url(db_path, id1, "https://cdn.example.test/shot-v2.png")?
+        let updated = list(db_path, 10)?
+        assert updated[0].remote_url == "https://cdn.example.test/shot-v2.png"
+
+        assert update_remote_url(db_path, id1, "")?
+        let cleared = list(db_path, 10)?
+        assert cleared[0].remote_url == ""
+
+        assert !update_remote_url(db_path, id1 + 999, "https://cdn.example.test/missing.png")?
+        assert count(db_path)? == 1
+    }
+}

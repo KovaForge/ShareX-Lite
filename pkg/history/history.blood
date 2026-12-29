@@ -263,6 +263,22 @@ pub fn search(
     decode_rows(rows)?
 }
 
+/// Updates `remote_url` on the history entry matching `id` and returns `true` when a row was updated.
+pub fn update_remote_url(db_path: str, id: i64, remote_url: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let db = open_writer(db_path)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(remote_url),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let res = try db.exec_params("UPDATE history SET remote_url = ? WHERE id = ?", params.view_of())
+    let changed = db.changes()
+    bsqlite.Database.close(move db)
+    if res is .Err(e) {
+        fail db_err(e)
+    }
+    changed > 0
+}
+
 /// Deletes the history entry matching `id` and returns `true` when a row was removed.
 pub fn delete(db_path: str, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
     let db = open_writer(db_path)?

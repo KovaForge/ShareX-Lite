@@ -11,9 +11,10 @@ test "X11 software MP4 arguments" {
     let p = plan(c)?
     let expected: Vec<str> = ["-n", "-f", "x11grab", "-framerate", "60", "-video_size", "640x480",
         "-i", ":0.0+7,9", "-vf", "format=yuv420p", "-pix_fmt", "yuv420p", "-c:v", "libx264",
-        "-crf", "17", "-an", "-movflags", "+faststart", "my clip.mp4"]
+        "-preset", "veryfast", "-crf", "17", "-an", "-movflags", "+faststart", "my clip.mp4"]
     assert p.capture.args == expected
     assert p.after_stop.is_empty() && p.temporary.is_empty()
+    assert p.output_path == "my clip.mp4"
 }
 
 test "Windows capture devices and NVENC" {
@@ -27,7 +28,15 @@ test "Windows capture devices and NVENC" {
     c.target = .DesktopDuplication
     let d = plan(c)?
     assert d.capture.args.contains("ddagrab=output_idx=0:framerate=30:video_size=640x480:offset_x=7:offset_y=9")
-    assert d.capture.args.contains("hwdownload,format=bgra,format=yuv420p")
+    assert !d.capture.args.contains("hwdownload,format=bgra,format=yuv420p")
+    assert !d.capture.args.contains("-pix_fmt")
+    assert d.capture.args.contains("h264_nvenc")
+
+    // Software fallback on DesktopDuplication still downloads to CPU for libx264.
+    c.encoder = .Software
+    let s = plan(c)?
+    assert s.capture.args.contains("hwdownload,format=bgra,format=yuv420p")
+    assert s.capture.args.contains("-preset") && s.capture.args.contains("veryfast")
 }
 
 test "macOS crop and audio index" {
@@ -48,17 +57,33 @@ test "macOS crop and audio index" {
     assert video_only.capture.args.contains("-an")
 }
 
-test "Wayland records once then uploads NV12 to VAAPI" {
+test "Wayland MP4 encodes directly with DMA-BUF VAAPI and veryfast x264" {
     let c = config(.Wayland)
     c.audio = "default"
     c.encoder = .Vaapi
     let p = plan(c)?
     assert p.capture.program == "wf-recorder"
     assert p.capture.args.contains("7,9 640x480") && p.capture.args.contains("--audio=default")
-    assert p.after_stop.len() == 1 && p.temporary.len() == 1
-    assert p.after_stop[0].args.contains(p.temporary[0])
-    assert p.after_stop[0].args.contains("format=nv12,hwupload")
-    assert p.after_stop[0].args.contains("h264_vaapi")
+    assert p.capture.args.contains("-c") && p.capture.args.contains("h264_vaapi")
+    assert p.capture.args.contains("-d") && p.capture.args.contains("/dev/dri/renderD128")
+    assert p.capture.args.contains("-F") && p.capture.args.contains("scale_vaapi=format=nv12")
+    assert !p.capture.args.contains("ffv1")
+    assert p.after_stop.is_empty() && p.temporary.is_empty()
+    assert p.output_path == "my clip.mp4"
+
+    c.encoder = .Software
+    let sw = plan(c)?
+    assert sw.capture.program == "wf-recorder"
+    assert sw.capture.args.contains("libx264")
+    assert sw.capture.args.contains("-p") && sw.capture.args.contains("preset=veryfast")
+    assert sw.after_stop.is_empty() && sw.temporary.is_empty()
+
+    c.format = .Gif
+    c.output = "clip.gif"
+    c.audio = ""
+    let gif = plan(c)?
+    assert gif.capture.args.contains("ffv1")
+    assert gif.after_stop.len() == 2 && gif.temporary.len() == 2
 }
 
 test "GIF palette passes reuse one recording" {
@@ -93,5 +118,112 @@ test "invalid geometry fps quality and output" {
     for path in ["", "-bad.mp4", "pipe:clip.mp4", "dir/.mp4", "clip.gif", "clip\0.mp4"] {
         c.output = path.clone()
         assert plan(c) is .Err(.InvalidOutput)
+    }
+}
+
+test "start rejects empty plan" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let empty = Plan {
+            capture: Command { program: "", args: [] },
+            after_stop: [],
+            temporary: [],
+            output_path: "out.mp4",
+        }
+        let got_invalid = false
+        match start(empty) {
+            .Err(.Plan { error: .InvalidSource }) => { got_invalid = true },
+            .Err(_) => assert false,
+            .Ok(session) => {
+                let _ = cancel(move session)
+                assert false
+            },
+        }
+        assert got_invalid
+    }
+}
+
+priv fn ffmpeg_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-version"]
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out.is_some()
+}
+
+test "live ffmpeg smoke test produces non-empty MP4 and palette GIF" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !ffmpeg_available() {
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("sxl-rec-smoke")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let mp4_path = dir.join("smoke.mp4")?
+        let mp4_plan = Plan {
+            capture: Command {
+                program: "ffmpeg",
+                args: [
+                    "-n", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-t", "0.4", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                    "-preset", "veryfast", "-an", "-movflags", "+faststart",
+                    mp4_path.clone(),
+                ],
+            },
+            after_stop: [],
+            temporary: [],
+            output_path: mp4_path.clone(),
+        }
+        let mp4_session = start(mp4_plan)?
+        let mp4_out = stop(move mp4_session)?
+        assert mp4_out.path == mp4_path
+        assert mp4_out.byte_size > 0
+
+        let gif_path = dir.join("smoke.gif")?
+        let raw_path = "${gif_path}.capture.mkv"
+        let palette_path = "${gif_path}.palette.png"
+        let gif_plan = Plan {
+            capture: Command {
+                program: "ffmpeg",
+                args: [
+                    "-n", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-t", "0.4", "-vf", "format=bgra", "-c:v", "ffv1",
+                    raw_path.clone(),
+                ],
+            },
+            after_stop: [
+                Command {
+                    args: ["-n", "-i", raw_path.clone(), "-vf", "palettegen", "-frames:v", "1", "-update", "1", palette_path.clone()],
+                },
+                Command {
+                    args: ["-n", "-i", raw_path.clone(), "-i", palette_path.clone(), "-filter_complex", "[0:v][1:v]paletteuse", "-loop", "0", gif_path.clone()],
+                },
+            ],
+            temporary: [raw_path.clone(), palette_path.clone()],
+            output_path: gif_path.clone(),
+        }
+        let gif_session = start(gif_plan)?
+        let gif_out = stop(move gif_session)?
+        assert gif_out.path == gif_path
+        assert gif_out.byte_size > 0
+        assert !std.sys.Fs.exists(raw_path)?
+        assert !std.sys.Fs.exists(palette_path)?
+
+        let cancel_path = dir.join("cancelled.mp4")?
+        let cancel_plan = Plan {
+            capture: Command {
+                program: "ffmpeg",
+                args: [
+                    "-n", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+                    "-an", cancel_path.clone(),
+                ],
+            },
+            after_stop: [],
+            temporary: [],
+            output_path: cancel_path.clone(),
+        }
+        let cancel_session = start(cancel_plan)?
+        assert cancel_session.is_running()
+        cancel(move cancel_session)?
+        assert !std.sys.Fs.exists(cancel_path)?
     }
 }

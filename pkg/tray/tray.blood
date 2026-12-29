@@ -24,6 +24,66 @@ pub struct Menu {
     pub recent: Vec<MenuItem>
 }
 
+/// Stable menu command mapped from a native `ui.TrayEvent.Menu { id }` value.
+@derive(Copy, std.Eq, std.Show)
+pub enum Command {
+    RegionCapture
+    ScrollingCapture
+    StartRecording
+    StopRecording
+    OpenWindow
+    Quit
+}
+
+/// Pure menu entry descriptor mirroring `ui.TrayItem` without depending on `ui`.
+@derive(std.Eq, std.Show)
+pub struct MenuItemSpec {
+    pub id: u32
+    pub label: str
+    pub enabled: bool
+    pub checked: bool
+    pub separator: bool
+}
+
+priv const MENU_ID_REGION: u32 = 1
+priv const MENU_ID_SCROLLING: u32 = 2
+priv const MENU_ID_START_RECORDING: u32 = 3
+priv const MENU_ID_STOP_RECORDING: u32 = 4
+priv const MENU_ID_OPEN_WINDOW: u32 = 5
+priv const MENU_ID_QUIT: u32 = 6
+
+/// Maps a native tray menu item identifier back to its typed `Command`.
+pub fn command_from_menu_id(id: u32) -> Option<Command> {
+    match id {
+        1 => .Some(.RegionCapture),
+        2 => .Some(.ScrollingCapture),
+        3 => .Some(.StartRecording),
+        4 => .Some(.StopRecording),
+        5 => .Some(.OpenWindow),
+        6 => .Some(.Quit),
+        _ => .None,
+    }
+}
+
+/// Builds platform-neutral menu specifications matching `ui.TrayItem` fields.
+pub fn menu_specs(t: Tray) -> Vec<MenuItemSpec> {
+    let recording = t.state is .Recording
+    let idle = t.state is .Idle
+    let toggle = if recording {
+        MenuItemSpec { id: MENU_ID_STOP_RECORDING, label: "Stop Recording", enabled: true, checked: true, separator: false }
+    } else {
+        MenuItemSpec { id: MENU_ID_START_RECORDING, label: "Start Recording", enabled: idle, checked: false, separator: false }
+    }
+    [
+        MenuItemSpec { id: MENU_ID_REGION, label: "Region Capture", enabled: idle, checked: false, separator: false },
+        MenuItemSpec { id: MENU_ID_SCROLLING, label: "Scrolling Capture", enabled: idle, checked: false, separator: false },
+        move toggle,
+        MenuItemSpec { id: 0, label: "", enabled: false, checked: false, separator: true },
+        MenuItemSpec { id: MENU_ID_OPEN_WINDOW, label: "Open ShareX-Lite", enabled: true, checked: false, separator: false },
+        MenuItemSpec { id: MENU_ID_QUIT, label: "Quit", enabled: idle, checked: false, separator: false },
+    ]
+}
+
 pub struct Tray {
     priv state: State = .Idle
     priv started: u64 = 0

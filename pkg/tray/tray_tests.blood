@@ -93,3 +93,36 @@ test "notification arguments preserve spaces and escape markup" {
     assert args.len() == 6 && args[0] == "notify-send"
     assert args[3] == "--" && args[4] == "--example" && args[5] == "a &amp; &lt;b&gt;.png"
 }
+
+test "menu_specs and command_from_menu_id map cleanly across states" {
+    let t = Tray.new(2)
+    let idle_specs = menu_specs(t)
+    assert idle_specs.len() == 6
+    assert idle_specs[0].id == 1 && idle_specs[0].label == "Region Capture" && idle_specs[0].enabled && !idle_specs[0].separator
+    assert idle_specs[1].id == 2 && idle_specs[1].label == "Scrolling Capture" && idle_specs[1].enabled
+    assert idle_specs[2].id == 3 && idle_specs[2].label == "Start Recording" && idle_specs[2].enabled && !idle_specs[2].checked
+    assert idle_specs[3].separator
+    assert idle_specs[4].id == 5 && idle_specs[4].label == "Open ShareX-Lite" && idle_specs[4].enabled
+    assert idle_specs[5].id == 6 && idle_specs[5].label == "Quit" && idle_specs[5].enabled
+
+    assert command_from_menu_id(0) == .None
+    assert command_from_menu_id(1) == .Some(.RegionCapture)
+    assert command_from_menu_id(2) == .Some(.ScrollingCapture)
+    assert command_from_menu_id(3) == .Some(.StartRecording)
+    assert command_from_menu_id(4) == .Some(.StopRecording)
+    assert command_from_menu_id(5) == .Some(.OpenWindow)
+    assert command_from_menu_id(6) == .Some(.Quit)
+    assert command_from_menu_id(99) == .None
+
+    let _ = t.dispatch(.StartRecording, 10)
+    let rec_specs = menu_specs(t)
+    assert !rec_specs[0].enabled && !rec_specs[1].enabled
+    assert rec_specs[2].id == 4 && rec_specs[2].label == "Stop Recording" && rec_specs[2].enabled && rec_specs[2].checked
+    assert rec_specs[4].enabled && !rec_specs[5].enabled
+
+    let _ = t.finish(.Recording, 20)
+    assert t.begin_upload()
+    let up_specs = menu_specs(t)
+    assert !up_specs[0].enabled && !up_specs[1].enabled && !up_specs[2].enabled
+    assert up_specs[4].enabled && !up_specs[5].enabled
+}

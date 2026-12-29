@@ -37,18 +37,12 @@ pub fn main() -> u8 {
                     db_path: hist_file,
                     settings: move app_settings,
                 }
-                provide { ui.WindowHost } {
-                    ui.app.run(
-                        "ShareX-Lite",
-                        980.0,
-                        660.0,
-                        move app_state,
-                        { s, mut v => ui_shell.draw(s.shell, mut v) },
-                        { mut s, move msg, mut _cmds => {
-                            let action = ui_shell.update_state(mut s.shell, move msg)
-                            handle_ui_action(mut s, move action)
-                        } },
-                    )
+                provide {
+                    ui.WindowHost, ui.ScreenHost, ui.InputHost, ui.NotifyHost,
+                    ui.GlobalShortcutsHost, ui.TrayHost, ui.RaiseHost,
+                    ui.desktop.DesktopSys, ui.desktop.Host.Live,
+                } {
+                    run_desktop(move app_state)
                 }
             }
             other => exec_command(other)

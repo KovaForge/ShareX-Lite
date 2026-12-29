@@ -61,6 +61,8 @@ pub struct AppState {
     pub config_path: str
     pub db_path: str
     pub settings: settings.Settings
+    pub pick: Option<CaptureTask> = .None
+    pub recording: Option<LiveRecording> = .None
 }
 
 /// Returns the CLI usage help text.
@@ -687,7 +689,7 @@ priv fn validate_and_canonicalize_hotkeys(
     })
 }
 
-priv fn folder_opener_program(target_os: std.os.Os) -> str {
+priv fn opener_program(target_os: std.os.Os) -> str {
     match target_os {
         .MacOs => "open"
         .Windows => "explorer"
@@ -695,18 +697,18 @@ priv fn folder_opener_program(target_os: std.os.Os) -> str {
     }
 }
 
-priv fn launch_folder_opener(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+priv fn launch_path_opener(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let trimmed = path.trim()
     if trimmed.is_empty() {
-        return .Err("save folder path is empty")
+        return .Err("path is empty")
     }
     let exists = std.sys.Fs.exists(trimmed) catch {
-        std.sys.IoError { kind, .. } => return .Err("could not inspect folder: $kind")
+        std.sys.IoError { kind, .. } => return .Err("could not inspect path: $kind")
     }
     if !exists {
-        return .Err("folder does not exist: $trimmed")
+        return .Err("path does not exist: $trimmed")
     }
-    let program = folder_opener_program(std.os.target())
+    let program = opener_program(std.os.target())
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, trimmed)
     let opts = std.sys.SpawnOptions {
@@ -805,7 +807,7 @@ pub fn handle_ui_action(
             }
         }
         .OpenFolder { path } => {
-            match launch_folder_opener(path) {
+            match launch_path_opener(path) {
                 .Ok(()) => ui_shell.set_status(mut app.shell, "Opened folder: ${path.trim()}")
                 .Err(msg) => ui_shell.set_status(mut app.shell, "Open folder failed: $msg")
             }
@@ -852,6 +854,15 @@ pub fn handle_ui_action(
                     return
                 }
             }
+            app.shell.config.save_folder = next.save_folder.clone()
+            app.shell.config.copy_to_clipboard = next.copy_image_to_clipboard
+            app.shell.config.s3_enabled = next.s3.enabled
+            app.shell.config.s3_bucket = next.s3.bucket.clone()
+            app.shell.config.s3_region = next.s3.r#region.clone()
+            app.shell.config.s3_endpoint = next.s3.endpoint.clone()
+            app.shell.config.s3_prefix = next.s3.object_prefix.clone()
+            app.shell.config.s3_custom_domain = next.s3.custom_domain.clone()
+            app.shell.config.s3_path_style = next.s3.path_style
             app.shell.config.region_hotkey = next.hotkeys.r#region.clone()
             app.shell.config.scrolling_hotkey = next.hotkeys.scrolling.clone()
             app.shell.config.record_hotkey = next.hotkeys.record.clone()
@@ -861,72 +872,31 @@ pub fn handle_ui_action(
             app.settings = move next
             ui_shell.set_status(mut app.shell, "Settings saved")
         }
-        .RegionCapture => {
-            let captured = capture.capture_screen_to_png(.None, "") catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Capture failed: ${capture.Error.message(e)}")
-                    return
-                }
-            }
-            let ts = storage.now_timestamp()
-            let formatted = storage.format_filename(app.settings.filename_pattern, ts, "ShareX-Lite", "png")
-            let stem = strip_png_ext(formatted)
-            let saved_path = storage.save_bytes_atomic(app.settings.save_folder, stem, "png", captured.png_bytes) catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Save failed: ${storage.Error.message(e)}")
-                    return
-                }
-            }
-            let clip_note = ""
-            if app.settings.copy_image_to_clipboard {
-                clipboard.copy_png_file(saved_path) catch {
-                    e => {
-                        clip_note = " (clipboard skipped: ${clipboard.Error.message(e)})"
-                    }
-                }
-            }
-            history.init(app.db_path) catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Saved $saved_path (history error: ${history.Error.message(e)})")
-                    return
-                }
-            }
-            let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-            let row_id = history.add(
-                app.db_path,
-                history.NewEntry {
-                    created_at: now_secs,
-                    kind: .Region,
-                    file_path: saved_path.clone(),
-                    width: captured.width,
-                    height: captured.height,
-                    byte_size: captured.png_bytes.len(),
-                    remote_url: "",
-                },
-            ) catch {
-                e => {
-                    ui_shell.set_status(mut app.shell, "Saved $saved_path (history error: ${history.Error.message(e)})")
-                    return
-                }
-            }
-            let item = ui_shell.HistoryItem {
-                id: row_id,
-                title: file_basename(saved_path),
-                kind_label: kind_display(.Region),
-                timestamp_label: format_timestamp_utc(now_secs),
-                file_path: saved_path.clone(),
-                dimensions_label: "${captured.width}x${captured.height}",
-                remote_url: "",
-            }
-            ui_shell.prepend_item(mut app.shell, move item)
-            ui_shell.set_status(mut app.shell, "Captured ${captured.width}x${captured.height} -> $saved_path$clip_note")
-        }
-        .ScrollingCapture => {
-            ui_shell.set_status(mut app.shell, "Scrolling capture wiring is scheduled for Stage 3")
-        }
+        .RegionCapture => request_pick(mut app, .Region)
+        .ScrollingCapture => request_pick(mut app, .Scrolling)
         .Record => {
-            ui_shell.set_status(mut app.shell, "GIF/MP4 recording wiring is scheduled for Stage 3")
+            let format = app.shell.recording_format.clone()
+            if app.recording.is_some() { stop_recording(mut app) }
+            else { request_pick(mut app, .Recording { format: recording_format(format) }) }
         }
+        .StartRecording { format } => request_pick(mut app, .Recording { format: recording_format(format) })
+        .StopRecording => stop_recording(mut app)
+        .CancelRecording => cancel_recording(mut app)
+        .OpenFile { path } => {
+            match launch_path_opener(path) {
+                .Ok(()) => ui_shell.set_status(mut app.shell, "Opened ${file_basename(path)}")
+                .Err(msg) => ui_shell.set_status(mut app.shell, "Open file failed: $msg")
+            }
+        }
+        .UploadSelected { id, path } => {
+            let note = upload_capture(mut app, id, path)
+            ui_shell.set_status(mut app.shell, note)
+        }
+        .CopyRemoteUrl { url } => {
+            let note = copy_text_note(url, "Copied URL to clipboard")
+            ui_shell.set_status(mut app.shell, note)
+        }
+        .ToggleTheme { dark } => app.shell.theme = if dark { .Dark } else { .Light }
     }
 }
 

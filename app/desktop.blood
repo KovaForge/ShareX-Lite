@@ -1,0 +1,453 @@
+namespace sharex_lite
+
+@derive(Copy, std.Eq)
+priv enum DeskWindow { Main, Cover { index: u32 } }
+
+priv enum DeskMsg {
+    Shell { value: ui_shell.Msg }
+    Cover { index: u32, value: overlay.CoverMsg }
+    NativeShortcut { id: u32 }
+    CancelCover
+    Close
+}
+
+priv struct Covers {
+    priv shot: Vec<ui.DisplayShot>
+    priv image: Vec<ui.ImageId>
+    priv selection: overlay.Overlay
+}
+
+priv enum AreaJob {
+    Save { rgba: annotations.ImageBuffer, output: overlay.Output }
+    Scroll { area: ScreenArea }
+    Record { area: ScreenArea, format: recording.Format }
+}
+
+priv struct Desktop {
+    priv app: AppState
+    priv covers: Option<Covers> = .None
+    priv job: Option<AreaJob> = .None
+    priv tray_icon: Option<ui.Tray> = .None
+    priv tray_state: Option<tray.State> = .None
+    priv portal: Option<ui.PortalShortcuts> = .None
+    priv registered: Option<settings.Hotkeys> = .None
+}
+
+priv fn binding_set(settings: settings.Hotkeys) -> Option<hotkeys.Bindings> {
+    let .Ok(capture) = hotkeys.parse(settings.r#region) else { return .None }
+    let .Ok(scrolling) = hotkeys.parse(settings.scrolling) else { return .None }
+    let .Ok(recording) = hotkeys.parse(settings.record) else { return .None }
+    .Some(hotkeys.Bindings { capture: move capture, scrolling: move scrolling, recording: move recording })
+}
+
+pub fn shortcut_msg(id: str) -> Option<ui_shell.Msg> {
+    match hotkeys.action_from_id(id) {
+        .Some(.RegionCapture) => .Some(.TriggerRegionCapture)
+        .Some(.ScrollingCapture) => .Some(.TriggerScrollingCapture)
+        .Some(.VideoRecording) => .Some(.ToggleRecording)
+        .None => .None
+    }
+}
+
+pub fn native_shortcut_msg(id: u32) -> Option<ui_shell.Msg> {
+    match id {
+        1 => shortcut_msg("region-capture")
+        2 => shortcut_msg("scrolling-capture")
+        3 => shortcut_msg("video-recording")
+        _ => .None
+    }
+}
+
+pub fn tray_shell_msg(id: u32, recording: bool) -> Option<ui_shell.Msg> {
+    match tray.command_from_menu_id(id) {
+        .Some(.RegionCapture) => .Some(.TriggerRegionCapture)
+        .Some(.ScrollingCapture) => .Some(.TriggerScrollingCapture)
+        .Some(.StartRecording) if !recording => .Some(.ToggleRecording)
+        .Some(.StopRecording) if recording => .Some(.ToggleRecording)
+        _ => .None
+    }
+}
+
+priv fn native_hotkey(mut window: ui.Window, id: u32, chord: hotkeys.Chord, mac: bool) -> bool needs { ui.WindowHost } {
+    let win = hotkeys.windows(chord)
+    let key = if mac { hotkeys.macos(chord).keycode } else { win.code }
+    let mods = ui.Mods {
+        cmd: (win.mask & (if mac { 8u32 } else { 2u32 })) != 0,
+        ctrl: (win.mask & (if mac { 2u32 } else { 8u32 })) != 0,
+        opt: (win.mask & 1) != 0, shift: (win.mask & 4) != 0
+    }
+    window.register_hotkey(id, key, mods)
+}
+
+priv fn sync_hotkeys(mut desk: Desktop, mut runner: ui.app.Runner<DeskWindow, DeskMsg>)
+    needs { ui.WindowHost, ui.GlobalShortcutsHost, std.sys.Stdio } {
+    let active = desk.app.settings.hotkeys
+    if desk.registered is .Some(last) && last == active { return }
+    let .Some(bindings) = binding_set(active) else {
+        std.sys.Stdio.eprintln("ShareX-Lite: invalid shortcut settings")
+        return
+    }
+    desk.registered = .Some(active.clone())
+    if std.mem.take(mut desk.portal) is .Some(bound) {
+        let portal = bound
+        portal.close()
+    }
+    let os = std.os.target()
+    let handle = runner.window_handle(.Main)
+    let ok = false
+    if !(os is .Linux) || ui.is_x11_window(handle) {
+        let _ = runner.with_window(.Main) { mut window =>
+            for id in 1u32..=3u32 { let _ = window.unregister_hotkey(id) }
+            let capture = native_hotkey(mut window, 1, bindings.capture, os is .MacOs)
+            let scrolling = native_hotkey(mut window, 2, bindings.scrolling, os is .MacOs)
+            let recording = native_hotkey(mut window, 3, bindings.recording, os is .MacOs)
+            ok = capture && scrolling && recording
+        }
+    } else if ui.PortalShortcuts.open() is .Some(opened) {
+        let portal = opened
+        let entries: Vec<ui.PortalShortcut> = []
+        for entry in hotkeys.portal_entries(bindings) {
+            entries.push(ui.PortalShortcut { id: entry.id.clone(), description: entry.description.clone(), preferred_trigger: entry.trigger.clone() })
+        }
+        ok = portal.bind(entries)
+        if ok { desk.portal = .Some(portal) }
+        else { portal.close() }
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("ShareX-Lite: some global shortcuts are unavailable or already taken")
+        ui_shell.set_status(mut desk.app.shell, "Some global shortcuts are unavailable. Use the capture buttons or check desktop bindings")
+    }
+}
+
+priv fn open_tray() -> Option<ui.Tray> needs { ui.TrayHost } {
+    let pixels: Vec<u8> = Vec.with_capacity(16 * 16 * 4)
+    for y in 0..16 {
+        for x in 0..16 {
+            let edge = x == 2 || x == 13 || y == 4 || y == 12
+            let body = x >= 2 && x <= 13 && y >= 4 && y <= 12
+            let lens = x >= 6 && x <= 9 && y >= 6 && y <= 10
+            if body && (edge || lens) { pixels.push_bytes([240u8, 248u8, 255u8, 255u8]) }
+            else if body { pixels.push_bytes([16u8, 87u8, 170u8, 255u8]) }
+            else { pixels.push_bytes([0u8, 0u8, 0u8, 0u8]) }
+        }
+    }
+    ui.Tray.open("sharex-lite", "ShareX-Lite", "ShareX-Lite", pixels, 16, 16)
+}
+
+priv fn sync_tray(mut desk: Desktop) needs { ui.TrayHost, std.sys.Stdio } {
+    let .Some(icon) = desk.tray_icon else { return }
+    let state: tray.State = if desk.app.recording.is_some() { .Recording }
+        else if desk.app.pick.is_some() || desk.job.is_some() { .Capturing }
+        else { .Idle }
+    if desk.tray_state is .Some(last) && last == state { return }
+    desk.tray_state = .Some(state)
+    let menu = tray.Tray.new(0)
+    if state is .Recording { let _ = menu.dispatch(.StartRecording, 0) }
+    if state is .Capturing { let _ = menu.dispatch(.RegionCapture, 0) }
+    let items: Vec<ui.TrayItem> = []
+    for item in tray.menu_specs(menu) {
+        items.push(ui.TrayItem {
+            id: item.id, label: item.label.clone(), enabled: item.enabled, checked: item.checked, separator: item.separator
+        })
+    }
+    if !icon.set_menu(items) {
+        std.sys.Stdio.eprintln("ShareX-Lite: system tray menu unavailable")
+    }
+    let _ = icon.set_tooltip(if state is .Recording { "ShareX-Lite: Recording" } else { "ShareX-Lite" })
+}
+
+priv fn open_covers(mut desk: Desktop) needs { ui.ScreenHost } {
+    let read = ui.read_screen()
+    match move read {
+        .Ok { displays } => {
+            let .Some(selection) = overlay.create_from_displays(displays) else {
+                desk.app.pick = .None
+                ui_shell.set_status(mut desk.app.shell, "Could not prepare the display overlay")
+                return
+            }
+            let image = Vec.filled(displays.len(), ui.ImageId.none())
+            desk.covers = .Some(Covers { shot: move displays, image: move image, selection: move selection })
+        }
+        other => {
+            desk.app.pick = .None
+            let note = screen_failure(other)
+            ui_shell.set_status(mut desk.app.shell, note)
+        }
+    }
+}
+
+priv fn close_covers(mut desk: Desktop, mut runner: ui.app.Runner<DeskWindow, DeskMsg>) needs { ui.WindowHost } {
+    desk.app.pick = .None
+    let .Some(covers) = std.mem.take(mut desk.covers) else { return }
+    for i in 0..covers.shot.len() {
+        let index = i.to_u32()
+        let _ = runner.with_window(.Cover { index }) { mut window =>
+            overlay.release_cover(mut covers.selection, index, mut window)
+            if !covers.image[i].is_none() { window.release_image(covers.image[i]) }
+        }
+    }
+    runner.wake_now()
+}
+
+priv fn declare_windows(desk: Desktop, mut shell: ui.app.Shell<DeskWindow, DeskMsg>) {
+    let visible = desk.app.pick.is_none() && (desk.job.is_none() || desk.job is .Some(.Save { .. }))
+    shell.window_with(.Main, "ShareX-Lite", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 980.0, h: 660.0 }, visible, close: .Ask },
+        theme: if desk.app.shell.theme is .Dark { .Dark } else { .Light }
+    })
+    shell.on_close(.Close)
+    if desk.covers is .Some(covers) {
+        for i in 0..covers.shot.len() {
+            let index = i.to_u32()
+            shell.window_with(.Cover { index }, "Select capture region", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 }, close: .Ask },
+                cover: .Some(index)
+            })
+            shell.on_close(.CancelCover)
+        }
+    }
+}
+
+priv fn wrap_shell(move value: ui_shell.Msg) -> DeskMsg { .Shell { value: move value } }
+
+priv fn draw_desktop(mut desk: Desktop, mut live: ui.app.WindowSlot<DeskWindow, DeskMsg>) needs { ui.WindowHost } {
+    match live.id {
+        .Main => {
+            live.session.scene.draft.scope("main", wrap_shell) { mut shell => ui_shell.draw(desk.app.shell, mut shell) }
+            for id in 1u32..=3u32 { live.session.scene.draft.key(.Hotkey { id }, ui.Mods {}, .NativeShortcut { id }) }
+        }
+        .Cover { index } => {
+            let .Some(covers) = std.mem.take(mut desk.covers) else { return }
+            defer { desk.covers = .Some(move covers) }
+            let at = index.to_u64()
+            let shot = covers.shot[at]
+            if covers.image[at].is_none() {
+                covers.image[at] = live.sh.replace_image(ui.ImageId.none(), shot.rgba, shot.pixel_w.to_u64(), shot.pixel_h.to_u64())
+            }
+            let image = covers.image[at]
+            overlay.sync_cover(mut covers.selection, index, mut live.sh)
+            live.session.scene.draft.scope("capture", |move value: overlay.CoverMsg| -> DeskMsg {
+                .Cover { index, value: move value }
+            }) { mut v => overlay.draw_cover(covers.selection, shot, index, image, mut v) }
+        }
+    }
+}
+
+priv fn cover_outcome(mut desk: Desktop, index: u32, move msg: overlay.CoverMsg) -> overlay.Outcome {
+    let .Some(covers) = std.mem.take(mut desk.covers) else { return .Active }
+    defer { desk.covers = .Some(move covers) }
+    if index.to_u64() >= covers.shot.len() { return .Active }
+    overlay.apply_cover_msg(mut covers.selection, covers.shot[index.to_u64()], move msg)
+}
+
+priv fn confirm_area(mut desk: Desktop, task: CaptureTask, bounds: region_select.Bounds, move rgba: annotations.ImageBuffer, output: overlay.Output) {
+    if task is .Region {
+        desk.job = .Some(.Save { rgba: move rgba, output })
+        return
+    }
+    let .Some(covers) = desk.covers else { return }
+    let .Some(area) = screen_area(covers.shot, bounds) else {
+        ui_shell.set_status(mut desk.app.shell, "Select an area within one display")
+        return
+    }
+    desk.job = if task is .Recording { format } { .Some(.Record { area, format }) } else { .Some(.Scroll { area }) }
+}
+
+priv fn apply_job(mut desk: Desktop)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, ui.ScreenHost, ui.InputHost, ui.desktop.Host, ui.NotifyHost } {
+    let .Some(job) = move std.mem.take(mut desk.job) else { return }
+    // Give the compositor time to remove the cover surfaces before reading.
+    std.sys.Clock.sleep(std.time.millis(180))
+    match move job {
+        .Save { rgba, output } => save_screen(mut desk.app, rgba, .Region, output)
+        .Record { area, format } => begin_recording(mut desk.app, area, format)
+        .Scroll { area } => match scroll_region(area) {
+            .Ok(image) => save_screen(mut desk.app, image, .Scrolling, .Accept)
+            .Err(message) => ui_shell.set_status(mut desk.app.shell, message)
+        }
+    }
+}
+
+priv fn shell_message(mut desk: Desktop, move msg: ui_shell.Msg)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let action = ui_shell.update_state(mut desk.app.shell, move msg)
+    handle_ui_action(mut desk.app, move action)
+}
+
+priv fn elapsed_text(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let tail = seconds % 60
+    if tail < 10 { "$minutes:0$tail" } else { "$minutes:$tail" }
+}
+
+priv fn update_recording_clock(mut app: AppState) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let old = move app.recording
+    let .Some(active) = move old else {
+        app.recording = .None
+        return false
+    }
+    let alive = active.session.is_running()
+    let seconds = (std.sys.Clock.now() - active.started_ns) / 1_000_000_000
+    app.recording = .Some(move active)
+    if !alive {
+        stop_recording(mut app)
+        return true
+    }
+    let elapsed = elapsed_text(seconds)
+    if elapsed == app.shell.recording_elapsed { return false }
+    ui_shell.set_recording_state(mut app.shell, true, elapsed)
+    true
+}
+
+priv fn poll_desktop(mut desk: Desktop, mut runner: ui.app.Runner<DeskWindow, DeskMsg>)
+    needs { ui.TrayHost, ui.GlobalShortcutsHost, ui.WindowHost, ui.RaiseHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if update_recording_clock(mut desk.app) { runner.invalidate(.Main) }
+    if desk.portal is .Some(portal) && portal.poll() is .Some(id) && shortcut_msg(id) is .Some(msg) {
+        shell_message(mut desk, move msg)
+        runner.invalidate(.Main)
+    }
+    if desk.tray_icon is .Some(icon) {
+        match icon.poll() {
+            .None => {}
+            .Activate => { let _ = ui.raise_handle(runner.window_handle(.Main)) }
+            .Menu { id } => {
+                match tray.command_from_menu_id(id) {
+                    .Some(.Quit) => runner.request_quit()
+                    .Some(.OpenWindow) => { let _ = ui.raise_handle(runner.window_handle(.Main)) }
+                    _ => {
+                        if tray_shell_msg(id, desk.app.recording.is_some()) is .Some(msg) {
+                            shell_message(mut desk, move msg)
+                            runner.invalidate(.Main)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn shutdown_desktop(move desk: Desktop) needs { std.sys.Fs, std.sys.Process, ui.TrayHost, ui.GlobalShortcutsHost } {
+    let Desktop { app, tray_icon, portal, .. } = move desk
+    shutdown_app(move app)
+    if tray_icon is .Some(opened) {
+        let icon = opened
+        icon.close()
+    }
+    if portal is .Some(bound) {
+        let session = bound
+        session.close()
+    }
+}
+
+pub fn run_desktop(move app: AppState) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+        ui.WindowHost, ui.ScreenHost, ui.InputHost, ui.NotifyHost, ui.GlobalShortcutsHost, ui.TrayHost, ui.RaiseHost, ui.desktop.Host } {
+    let desk = Desktop { app: move app, tray_icon: open_tray() }
+    if desk.tray_icon.is_none() { std.sys.Stdio.eprintln("ShareX-Lite: system tray unavailable") }
+    defer shutdown_desktop(move desk)
+    let runner = ui.app.Runner.open<DeskWindow, DeskMsg>()
+    defer {
+        close_covers(mut desk, mut runner)
+        runner.close()
+    }
+    runner.set_idle_wait_ms(100)
+    while !runner.should_exit() {
+        if runner.is_open(.Main) { poll_desktop(mut desk, mut runner) }
+        if runner.should_exit() { break }
+        let clean = false
+        defer { if !clean { runner.abort_turn() } }
+        runner.sh.clear()
+        declare_windows(desk, mut runner.sh)
+        runner.reconcile_windows()
+        if !runner.is_open(.Main) {
+            std.sys.Stdio.eprintln("ShareX-Lite: could not open desktop window")
+            return 2
+        }
+        if desk.app.pick.is_some() && desk.covers.is_none() {
+            std.sys.Clock.sleep(std.time.millis(120))
+            open_covers(mut desk)
+            clean = true
+            continue
+        }
+        if desk.job.is_some() {
+            apply_job(mut desk)
+            runner.invalidate(.Main)
+            clean = true
+            continue
+        }
+        let cover_failed = false
+        if desk.covers is .Some(covers) {
+            for i in 0..covers.shot.len() {
+                if !runner.is_open(.Cover { index: i.to_u32() }) { cover_failed = true }
+            }
+        }
+        if cover_failed {
+            close_covers(mut desk, mut runner)
+            ui_shell.set_status(mut desk.app.shell, "Could not open a fullscreen cover on every display")
+            clean = true
+            continue
+        }
+        sync_hotkeys(mut desk, mut runner)
+        sync_tray(mut desk)
+        let pump = runner.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if runner.is_post_route() { break }
+                    if runner.should_exit() || runner.check_quit_after_step() {
+                        clean = true
+                        return 0
+                    }
+                    if runner.take_shell_dirty() {
+                        runner.wake_now()
+                        break
+                    }
+                    if runner.take_shell_then_step() {
+                        pump = runner.begin_step()
+                        if !(pump is .Done) { continue }
+                    }
+                    runner.reconcile_wakes()
+                    runner.begin_post_route()
+                    pump = runner.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    if move runner.take_slot(slot) is .Some(live) {
+                        draw_desktop(mut desk, mut live)
+                        runner.restore_slot(slot, move live)
+                    }
+                    pump = runner.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = runner.begin_on_any(slot)
+                    match move msg {
+                        .Shell { value } => shell_message(mut desk, move value)
+                        .NativeShortcut { id } => {
+                            if native_shortcut_msg(id) is .Some(m) { shell_message(mut desk, move m) }
+                        }
+                        .Cover { index, value } => match move cover_outcome(mut desk, index, move value) {
+                            .Active => {}
+                            .Cancelled => {
+                                close_covers(mut desk, mut runner)
+                                ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
+                            }
+                            .Confirmed { area, image, output } => {
+                                if desk.app.pick is .Some(task) { confirm_area(mut desk, task, area, move image, output) }
+                                close_covers(mut desk, mut runner)
+                            }
+                        }
+                        .CancelCover => {
+                            close_covers(mut desk, mut runner)
+                            ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
+                        }
+                        .Close => sink.quit()
+                    }
+                    pump = runner.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => pump = runner.finish_shell_change(slot, info)
+            }
+        }
+        clean = true
+    }
+    0
+}

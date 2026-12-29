@@ -6,15 +6,22 @@ Package {
     entry: "sharex_lite.main"
     deps: [
         Dep { name: "annotations", caps: [] }
+        Dep { name: "region_select", caps: [] }
+        Dep { name: "overlay", allow_ffi: true }
         Dep { name: "hotkeys", caps: [] }
+        Dep { name: "tray", caps: [] }
+        Dep { name: "s3", caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "recording", caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "scrolling", caps: [] }
         Dep { name: "settings", caps: [.Env, .Fs] }
         Dep { name: "storage", caps: [.Clock, .Env, .Fs] }
         Dep { name: "clipboard", caps: [.Env, .Fs, .Process] }
         Dep { name: "history", caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "capture", caps: [.Clock, .Env, .Fs, .Process] }
         Dep { name: "ui_shell", allow_ffi: true }
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Git { url: "https://github.com/ShareX/blood", rev: "25bc0c99d2588fb1940b595c2afdadb09d6bc0e0", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Git { url: "https://github.com/ShareX/blood", rev: "25bc0c99d2588fb1940b595c2afdadb09d6bc0e0", path: "pkg/ui/app" }, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Git { url: "https://github.com/ShareX/blood", rev: "25bc0c99d2588fb1940b595c2afdadb09d6bc0e0", path: "pkg/ui/desktop" }, allow_ffi: true }
     ]
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["app/*_tests.blood"] }

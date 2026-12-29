@@ -1,7 +1,7 @@
 Package {
     name: "s3"
     src: "."
-    caps: [.Env]
+    caps: [.Clock, .Env, .Fs, .Process]
     deps: []
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/s3/*_tests.blood"] }

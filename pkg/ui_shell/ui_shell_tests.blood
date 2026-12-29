@@ -93,6 +93,7 @@ test "empty state distinguishes no captures from filtered-empty" {
     let empty = new_state(empty_config())
     assert empty_state_title(empty) == "No captures yet"
     assert empty_state_hint(empty).contains("Region Capture")
+    assert empty_state_hint(empty).contains("Start Recording")
 
     let populated = new_state(sample_config())
     let _ = update_state(mut populated, .SetSearch { query: "does-not-exist" })
@@ -316,8 +317,24 @@ test "light and dark render usable inspector and recording controls at both widt
                 let .Some(at) = w.rect_of(id) else { fail std.NotFound {} }
                 assert at.w > 0.0 && at.h > 0.0 && at.x+at.w <= panel.x+panel.w && at.y+at.h <= panel.y+panel.h
             }
-            let .Some(cancel) = w.rect_of(root.child("recording").child("cancel_recording")) else { fail std.NotFound {} }
-            assert cancel.w > 0.0 && cancel.x+cancel.w <= dims.0
+            let cap_bar = root.child("capture_bar")
+            let rec_card = cap_bar.child("recording")
+            let rec_controls = rec_card.child("controls")
+            let .Some(bar_rect) = w.rect_of(cap_bar) else { fail std.NotFound {} }
+            let .Some(rec_rect) = w.rect_of(rec_card) else { fail std.NotFound {} }
+            let .Some(reg_rect) = w.rect_of(cap_bar.child("act_region")) else { fail std.NotFound {} }
+            let .Some(scr_rect) = w.rect_of(cap_bar.child("act_scrolling")) else { fail std.NotFound {} }
+            assert reg_rect.w > 0.0 && scr_rect.w > 0.0 && rec_rect.w > 0.0
+            assert rec_rect.x + rec_rect.w <= bar_rect.x + bar_rect.w + 0.5
+            let .Some(toggle_btn) = w.rect_of(rec_controls.child("toggle_recording")) else { fail std.NotFound {} }
+            let .Some(cancel) = w.rect_of(rec_controls.child("cancel_recording")) else { fail std.NotFound {} }
+            assert toggle_btn.w > 0.0 && toggle_btn.x + toggle_btn.w <= rec_rect.x + rec_rect.w
+            assert cancel.w > 0.0 && cancel.x + cancel.w <= rec_rect.x + rec_rect.w
+            let .Some(open_btn) = w.rect_of(inspector.child("file_actions").child("btn_open_file")) else { fail std.NotFound {} }
+            let .Some(div_rect) = w.rect_of(inspector.child("danger_divider")) else { fail std.NotFound {} }
+            let .Some(del_btn) = w.rect_of(inspector.child("remove_action").child("btn_delete")) else { fail std.NotFound {} }
+            assert div_rect.y >= open_btn.y + open_btn.h
+            assert del_btn.y >= div_rect.y + div_rect.h && del_btn.x + del_btn.w <= panel.x + panel.w
         }
     }
     assert update_state(mut s,.ToggleTheme) is .ToggleTheme { dark: true }
@@ -349,7 +366,7 @@ test "headless recording and inspector buttons dispatch their visible actions" {
     let w = ui.Scene.new<Msg>(640.0,520.0)
     let sh = ui.Window.headless(.Dark)
     let root = ui.key("root")
-    let rec = root.child("recording")
+    let rec = root.child("capture_bar").child("recording").child("controls")
     let inspector = root.child("history_panel").child("history_body").child("inspector")
     let _ = w.step_with(s,mut sh,ui.OutlineText {},draw_test_shell)
     click_shell(mut w,mut s,rec.child("recording_format"))?
@@ -368,4 +385,194 @@ test "headless recording and inspector buttons dispatch their visible actions" {
     assert s.action is .UploadSelected { id: 1, .. }
     click_shell(mut w,mut s,inspector.child("remote_actions").child("btn_copy_url"))?
     assert s.action is .CopyRemoteUrl { url: "https://example.invalid/region_1.png" }
+}
+
+priv fn qa_two_image_config() -> ShellConfig {
+    let items: Vec<HistoryItem> = [
+        HistoryItem {
+            id: 2,
+            title: "ShareX_2026-12-29_11-45-55.png",
+            kind_label: "Region",
+            timestamp_label: "2026-12-29 11:45 UTC",
+            file_path: "/tmp/qa/captures/ShareX_2026-12-29_11-45-55.png",
+            dimensions_label: "640x360",
+            remote_url: "https://example.invalid/55.png",
+        },
+        HistoryItem {
+            id: 1,
+            title: "ShareX_2026-12-29_11-45-54.png",
+            kind_label: "Region",
+            timestamp_label: "2026-12-29 11:45 UTC",
+            file_path: "/tmp/qa/captures/ShareX_2026-12-29_11-45-54.png",
+            dimensions_label: "640x360",
+            remote_url: "",
+        },
+    ]
+    ShellConfig {
+        version: "0.1.0",
+        save_folder: "/tmp/qa/captures",
+        copy_to_clipboard: true,
+        s3_enabled: true,
+        s3_bucket: "qa-bucket",
+        region_hotkey: "PrintScreen",
+        scrolling_hotkey: "Ctrl+Shift+PrintScreen",
+        record_hotkey: "Shift+PrintScreen",
+        items,
+    }
+}
+
+test "details inspector stays bound strictly to visible filtered items" {
+    let s = new_state(qa_two_image_config())
+    assert s.selected_id is .Some(2)
+
+    // Step (a): switching to empty Videos tab clears selection and blocks inspector actions.
+    let _ = update_state(mut s, .SetFilter { tab: .Videos })
+    assert filtered_indices(s).is_empty()
+    assert s.selected_id is .None
+    assert selected_item(s) is .None
+    assert update_state(mut s, .CopySelectedImage) is .None
+    assert update_state(mut s, .CopySelectedPath) is .None
+    assert update_state(mut s, .OpenSelectedFile) is .None
+    assert update_state(mut s, .UploadSelected) is .None
+    assert update_state(mut s, .CopySelectedUrl) is .None
+    assert update_state(mut s, .DeleteSelected) is .None
+    assert update_state(mut s, .SelectItem { id: 2 }) is .None
+    assert s.config.items.len() == 2
+
+    // Headless render confirms no inspector action buttons are present when hidden.
+    let w_empty = ui.Scene.new<Msg>(1280.0, 800.0)
+    let sh_empty = ui.Window.headless(.Dark)
+    let _ = w_empty.step_with(s, mut sh_empty, ui.OutlineText {}, draw)
+    let inspector = ui.key("root").child("history_panel").child("history_body").child("inspector")
+    assert w_empty.rect_of(inspector.child("no_selection").child("empty_inspector")) is .Some(_)
+    assert w_empty.rect_of(inspector.child("copy_actions").child("btn_copy_img")) is .None
+    assert w_empty.rect_of(inspector.child("file_actions").child("btn_open_file")) is .None
+    assert w_empty.rect_of(inspector.child("remote_actions").child("btn_upload")) is .None
+    assert w_empty.rect_of(inspector.child("remove_action").child("btn_delete")) is .None
+
+    // Step (b): switching back to All and narrowing search moves selection to visible match (#1).
+    let _ = update_state(mut s, .SetFilter { tab: .All })
+    assert s.selected_id is .Some(2)
+    let _ = update_state(mut s, .SetSearch { query: "11-45-54" })
+    assert filtered_indices(s).len() == 1
+    assert s.selected_id is .Some(1)
+    assert selected_item(s) is .Some(HistoryItem { id: 1, .. })
+    assert update_state(mut s, .CopySelectedPath) is .CopyPath {
+        id: 1,
+        path: "/tmp/qa/captures/ShareX_2026-12-29_11-45-54.png",
+    }
+    assert update_state(mut s, .SelectItem { id: 2 }) is .None
+
+    // Step (c): deleting #1 under active search leaves 0 visible and never jumps to hidden #2.
+    assert update_state(mut s, .DeleteSelected) is .DeleteItem {
+        id: 1,
+        path: "/tmp/qa/captures/ShareX_2026-12-29_11-45-54.png",
+    }
+    assert filtered_indices(s).is_empty()
+    assert s.selected_id is .None
+    assert selected_item(s) is .None
+    assert s.config.items.len() == 1
+    assert s.config.items[0].id == 2
+    assert update_state(mut s, .DeleteSelected) is .None
+    assert update_state(mut s, .OpenSelectedFile) is .None
+    assert s.config.items.len() == 1
+
+    // Even if selected_id were stale/hidden, selected_item refuses to expose it.
+    s.selected_id = .Some(2)
+    assert selected_item(s) is .None
+}
+
+test "settings switches align flush with headings and toggle cleanly in both themes" {
+    for mode in [ThemeMode.Dark, ThemeMode.Light] {
+        let s = ShellTest { shell: new_state(sample_config()) }
+        s.shell.theme = mode
+        let _ = update_state(mut s.shell, .ShowPanel { tab: .Settings })
+        let w = ui.Scene.new<Msg>(1280.0, 800.0)
+        let sh = ui.Window.headless(if mode is .Dark { .Dark } else { .Light })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_test_shell)
+        let scroll = ui.key("root").child("settings_panel").child("settings_body").child("settings_scroll")
+        let .Some(head_rect) = w.rect_of(scroll.child("storage_heading")) else { fail std.NotFound {} }
+        let sw = scroll.child("clipboard_row").child("copy_clipboard")
+        let .Some(sw_rect) = w.rect_of(sw.child("action")) else { fail std.NotFound {} }
+        let .Some(track_rect) = w.rect_of(sw.child("indicator").child("track")) else { fail std.NotFound {} }
+        let .Some(thumb_rect) = w.rect_of(sw.child("indicator").child("track").child("thumb")) else { fail std.NotFound {} }
+        assert sw_rect.x == head_rect.x
+        assert thumb_rect.x >= track_rect.x && thumb_rect.x + thumb_rect.w <= track_rect.x + track_rect.w
+        assert s.shell.draft.copy_to_clipboard
+        click_shell(mut w, mut s, sw.child("action"))?
+        assert !s.shell.draft.copy_to_clipboard
+    }
+}
+
+test "settings hotkeys fit cleanly at 1280x800 with and without validation errors" {
+    for mode in [ThemeMode.Dark, ThemeMode.Light] {
+        let s = new_state(sample_config())
+        s.theme = mode
+        let _ = update_state(mut s, .ShowPanel { tab: .Settings })
+        let w = ui.Scene.new<Msg>(1280.0, 800.0)
+        let sh = ui.Window.headless(if mode is .Dark { .Dark } else { .Light })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let panel = ui.key("root").child("settings_panel")
+        let body = panel.child("settings_body")
+        let scroll = body.child("settings_scroll")
+        let .Some(scroll_rect) = w.rect_of(scroll) else { fail std.NotFound {} }
+        let .Some(footer_rect) = w.rect_of(panel.child("settings_actions")) else { fail std.NotFound {} }
+        assert scroll_rect.y + scroll_rect.h <= footer_rect.y
+        assert w.rect_of(body.child("scroll_cue")) is .None
+        for hk in ["hk_region", "hk_scrolling", "hk_record"] {
+            let .Some(r) = w.rect_of(scroll.child("hk_row").child(hk)) else { fail std.NotFound {} }
+            assert r.h > 0.0 && r.y + r.h <= scroll_rect.y + scroll_rect.h
+        }
+
+        // Trigger validation error banner and verify Hotkeys still fit without clipping at 1280x800.
+        let _ = update_state(mut s, .SetRegionHotkey { value: "" })
+        let _ = update_state(mut s, .SaveSettings)
+        assert !s.settings_error.is_empty()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let .Some(err_rect) = w.rect_of(panel.child("settings_error")) else { fail std.NotFound {} }
+        let .Some(scroll_err_rect) = w.rect_of(scroll) else { fail std.NotFound {} }
+        assert scroll_err_rect.y + scroll_err_rect.h <= err_rect.y
+        for hk in ["hk_region", "hk_scrolling", "hk_record"] {
+            let .Some(r) = w.rect_of(scroll.child("hk_row").child(hk)) else { fail std.NotFound {} }
+            assert r.h > 0.0 && r.y + r.h <= scroll_err_rect.y + scroll_err_rect.h
+        }
+    }
+
+    // Compact viewport shows scroll cue so users know Settings can scroll.
+    let compact = new_state(sample_config())
+    let _ = update_state(mut compact, .ShowPanel { tab: .Settings })
+    let wc = ui.Scene.new<Msg>(640.0, 520.0)
+    let shc = ui.Window.headless(.Dark)
+    let _ = wc.step_with(compact, mut shc, ui.OutlineText {}, draw)
+    let panel_c = ui.key("root").child("settings_panel")
+    assert wc.rect_of(panel_c.child("settings_body").child("scroll_cue")) is .Some(_)
+    assert wc.rect_of(panel_c.child("settings_actions").child("footer_hints").child("scroll_hint")) is .Some(_)
+}
+
+test "status_tone classifies errors, warnings, and routine info" {
+    assert status_tone("Upload failed: set SHAREX_S3_ACCESS_KEY_ID") is .Error
+    assert status_tone("Screen capture is unavailable on this desktop") is .Error
+    assert status_tone("Settings error: empty folder") is .Error
+    assert status_tone("Could not start recording. Check FFmpeg") is .Error
+    assert status_tone("Fix invalid hotkey settings") is .Error
+    assert status_tone("Some global shortcuts are unavailable") is .Warning
+    assert status_tone("No capture selected") is .Warning
+    assert status_tone("Ready | 2 captures") is .Normal
+    assert status_tone("Copied image to clipboard") is .Normal
+    assert status_tone("Settings saved") is .Normal
+}
+
+test "wrap_display_lines wraps long file paths and UTF-8 names without losing text" {
+    let path = "/tmp/qa/captures/ShareX_2026-12-29_11-45-54.png"
+    let lines = wrap_display_lines(path, 28)
+    assert lines.len() >= 2
+    assert lines[0] == "/tmp/qa/captures/"
+    let joined = std.text.join(lines, "")
+    assert joined == path
+
+    let utf8_path = "/tmp/capturas/captura_año_2026_rápida_final.png"
+    let u_lines = wrap_display_lines(utf8_path, 20)
+    assert u_lines.len() >= 2
+    assert std.text.join(u_lines, "") == utf8_path
 }

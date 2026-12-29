@@ -238,7 +238,6 @@ pub fn new_state(move config: ShellConfig) -> ShellState {
 
 /// Inserts a newly saved capture at the front of History and selects it.
 pub fn prepend_item(mut s: ShellState, move item: HistoryItem) {
-    let new_id = item.id
     let old = std.mem.replace<Vec<HistoryItem>>(mut s.config.items, [])
     let next: Vec<HistoryItem> = Vec.with_capacity(old.len() + 1)
     next.push(move item)
@@ -246,7 +245,7 @@ pub fn prepend_item(mut s: ShellState, move item: HistoryItem) {
         next.push(old[i].clone())
     }
     s.config.items = move next
-    s.selected_id = .Some(new_id)
+    select_first_visible(mut s, filtered_indices(s))
 }
 
 /// Updates the status bar text shown at the bottom of the main window.
@@ -271,17 +270,118 @@ priv fn can_upload(s: ShellState) -> bool {
     s.config.s3_enabled || !s.config.s3_bucket.trim().is_empty()
 }
 
-/// Returns the currently selected history item, if one exists.
-pub fn selected_item(s: ShellState) -> Option<HistoryItem> {
-    let .Some(target_id) = s.selected_id else {
-        return .None
-    }
-    for i in 0..s.config.items.len() {
-        if s.config.items[i].id == target_id {
-            return .Some(s.config.items[i].clone())
+priv fn visible_item_index(s: ShellState, id: i64) -> Option<u64> {
+    for i in filtered_indices(s) {
+        if s.config.items[i].id == id {
+            return .Some(i)
         }
     }
     .None
+}
+
+priv fn select_first_visible(mut s: ShellState, indices: [u64]) {
+    s.selected_id = if indices.is_empty() { .None } else { .Some(s.config.items[indices[0]].id) }
+}
+
+/// Visual tone for status bar messages.
+@derive(Copy, std.Eq, std.Show)
+pub enum StatusTone {
+    Normal
+    Warning
+    Error
+}
+
+/// Classifies a status bar message so failures and warnings stand out from routine info.
+pub fn status_tone(text: str) -> StatusTone {
+    let low = std.text.ascii_lower_str(text.trim())
+    if low.is_empty() {
+        return .Normal
+    }
+    if low.contains("failed")
+        || low.contains("error")
+        || low.contains("could not")
+        || low.contains("cannot ")
+        || low.contains("did not finish")
+        || low.contains("invalid")
+        || low.contains("conflicting")
+        || low.contains("was not found")
+        || low.contains("screen capture is unavailable")
+    {
+        return .Error
+    }
+    if low.contains("unavailable")
+        || low.contains("no capture selected")
+        || low.contains("no save folder")
+        || low.contains("finish the active capture")
+    {
+        return .Warning
+    }
+    .Normal
+}
+
+/// Splits long unbroken text (such as file paths or URLs) into display lines up to `max_chars`.
+pub fn wrap_display_lines(text: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() || max_chars == 0 {
+        out.push(text.clone())
+        return out
+    }
+    let raw_lines = text.split("\n")
+    for li in 0..raw_lines.len() {
+        let seg = raw_lines[li]
+        if seg.is_empty() {
+            out.push("")
+            continue
+        }
+        let start: u64 = 0
+        let total = seg.len()
+        while start < total {
+            let pos = start
+            let count: u64 = 0
+            let last_slash_end: u64 = 0
+            let last_soft_end: u64 = 0
+            let min_break = max_chars / 3
+            while pos < total && count < max_chars {
+                let dec = std.text.decode_char(seg, pos)
+                let step = if dec.len > 0 { dec.len } else { 1 }
+                let next_pos = pos + step
+                count += 1
+                if count >= min_break && step == 1 {
+                    let b = seg.byte(pos)
+                    if b == '/' || b == '\\' || b == ' ' {
+                        last_slash_end = next_pos
+                    } else if b == '-' || b == '_' || b == '.' || b == '?' || b == '&' {
+                        last_soft_end = next_pos
+                    }
+                }
+                pos = next_pos
+            }
+            if pos >= total {
+                out.push(seg[start..total].clone())
+                break
+            }
+            let cut = if last_slash_end > start {
+                last_slash_end
+            } else if last_soft_end > start {
+                last_soft_end
+            } else {
+                pos
+            }
+            out.push(seg[start..cut].clone())
+            start = cut
+        }
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    out
+}
+
+/// Returns the selected history item when it is visible in the current list.
+pub fn selected_item(s: ShellState) -> Option<HistoryItem> {
+    let .Some(id) = s.selected_id else { return .None }
+    let .Some(i) = visible_item_index(s, id) else { return .None }
+    .Some(s.config.items[i].clone())
 }
 
 /// Returns true when the Settings draft differs from the committed configuration.
@@ -301,7 +401,7 @@ pub fn empty_state_title(s: ShellState) -> str {
 /// Returns the empty-state helper hint for the History panel.
 pub fn empty_state_hint(s: ShellState) -> str {
     if s.config.items.is_empty() {
-        "Use Region Capture, Scrolling Capture, or Record GIF/MP4 above."
+        "Use Region Capture, Scrolling Capture, or Start Recording."
     } else {
         "Try clearing the search query or switching to All."
     }
@@ -374,19 +474,28 @@ priv fn remove_selected_item(mut s: ShellState) -> Option<HistoryItem> {
     let .Some(target_id) = s.selected_id else {
         return .None
     }
-    let .Some(remove_idx) = find_item_index(s.config.items, target_id) else {
-        s.selected_id = .None
+    let before = filtered_indices(s)
+    let found_pos: Option<u64> = for vi in 0..before.len() {
+        if s.config.items[before[vi]].id == target_id {
+            break .Some(vi)
+        }
+    } else {
+        .None
+    }
+    let .Some(vis_pos) = found_pos else {
         return .None
     }
+    let remove_idx = before[vis_pos]
     let removed = s.config.items.remove(remove_idx) catch {
         NotFound => return .None
     }
-    if s.config.items.is_empty() {
+    let after = filtered_indices(s)
+    if after.is_empty() {
         s.selected_id = .None
-    } else if remove_idx < s.config.items.len() {
-        s.selected_id = .Some(s.config.items[remove_idx].id)
+    } else if vis_pos < after.len() {
+        s.selected_id = .Some(s.config.items[after[vis_pos]].id)
     } else {
-        s.selected_id = .Some(s.config.items[s.config.items.len() - 1].id)
+        s.selected_id = .Some(s.config.items[after[after.len() - 1]].id)
     }
     .Some(move removed)
 }
@@ -524,13 +633,17 @@ pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
         }
         .SetFilter { tab } => {
             s.filter = tab
-            let visible = filtered_indices(s).len()
+            let indices = filtered_indices(s)
+            select_first_visible(mut s, indices)
+            let visible = indices.len()
             s.status_text = "Filter: ${filter_label(tab)} ($visible shown)"
             .None
         }
         .SetSearch { query } => {
             s.search_query = move query
-            let visible = filtered_indices(s).len()
+            let indices = filtered_indices(s)
+            select_first_visible(mut s, indices)
+            let visible = indices.len()
             if s.search_query.trim().is_empty() {
                 s.status_text = "Filter: ${filter_label(s.filter)} ($visible shown)"
             } else {
@@ -539,6 +652,7 @@ pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
             .None
         }
         .SelectItem { id } => {
+            if visible_item_index(s, id).is_none() { return .None }
             s.selected_id = .Some(id)
             s.status_text = "Selected capture #$id"
             .ItemSelected { id }
@@ -651,63 +765,100 @@ priv struct Palette {
     panel_bg: ui.Color
     surface_bg: ui.Color
     hover_bg: ui.Color
+    accent_hover_bg: ui.Color
+    field_focus_bg: ui.Color
     border: ui.Color
+    hover_border: ui.Color
+    focus_border: ui.Color
     accent: ui.Color
     accent_soft: ui.Color
+    switch_off_bg: ui.Color
+    switch_off_border: ui.Color
+    switch_knob: ui.Color
+    switch_knob_border: ui.Color
     text: ui.Color
     muted: ui.Color
+    placeholder: ui.Color
     success: ui.Color
     danger: ui.Color
     danger_soft: ui.Color
+    danger_hover_bg: ui.Color
     warn: ui.Color
 }
 
 priv fn palette(mode: ThemeMode) -> Palette {
     match mode {
         .Dark => Palette {
-            window_bg: ui.Color.from_rgb(0x0f1218,1.0),
-            panel_bg: ui.Color.from_rgb(0x161b24,1.0),
-            surface_bg: ui.Color.from_rgb(0x1d2430,1.0),
-            hover_bg: ui.Color.from_rgb(0x252e3d,1.0),
-            border: ui.Color.from_rgb(0x2b3545,1.0),
-            accent: ui.Color.from_rgb(0x38bdf8,1.0),
-            accent_soft: ui.Color.from_rgb(0x163246,1.0),
-            text: ui.Color.from_rgb(0xe6edf3,1.0),
-            muted: ui.Color.from_rgb(0x94a3b8,1.0),
-            success: ui.Color.from_rgb(0x4ade80,1.0),
-            danger: ui.Color.from_rgb(0xf87171,1.0),
-            danger_soft: ui.Color.from_rgb(0x3b191c,1.0),
-            warn: ui.Color.from_rgb(0xfbbf24,1.0)
+            window_bg: ui.Color.from_rgb(0x0f1218, 1.0),
+            panel_bg: ui.Color.from_rgb(0x161b24, 1.0),
+            surface_bg: ui.Color.from_rgb(0x1d2430, 1.0),
+            hover_bg: ui.Color.from_rgb(0x2d3d52, 1.0),
+            accent_hover_bg: ui.Color.from_rgb(0x1f4b68, 1.0),
+            field_focus_bg: ui.Color.from_rgb(0x151e2c, 1.0),
+            border: ui.Color.from_rgb(0x2b3545, 1.0),
+            hover_border: ui.Color.from_rgb(0x64748b, 1.0),
+            focus_border: ui.Color.from_rgb(0x7dd3fc, 1.0),
+            accent: ui.Color.from_rgb(0x38bdf8, 1.0),
+            accent_soft: ui.Color.from_rgb(0x163246, 1.0),
+            switch_off_bg: ui.Color.from_rgb(0x334155, 1.0),
+            switch_off_border: ui.Color.from_rgb(0x475569, 1.0),
+            switch_knob: ui.Color.from_rgb(0xffffff, 1.0),
+            switch_knob_border: ui.Color.from_rgb(0x0f172a, 0.28),
+            text: ui.Color.from_rgb(0xe6edf3, 1.0),
+            muted: ui.Color.from_rgb(0x94a3b8, 1.0),
+            placeholder: ui.Color.from_rgb(0x64748b, 1.0),
+            success: ui.Color.from_rgb(0x4ade80, 1.0),
+            danger: ui.Color.from_rgb(0xf87171, 1.0),
+            danger_soft: ui.Color.from_rgb(0x3b191c, 1.0),
+            danger_hover_bg: ui.Color.from_rgb(0x542226, 1.0),
+            warn: ui.Color.from_rgb(0xfbbf24, 1.0),
         },
         .Light => Palette {
-            window_bg: ui.Color.from_rgb(0xf1f5f9,1.0),
-            panel_bg: ui.Color.from_rgb(0xffffff,1.0),
-            surface_bg: ui.Color.from_rgb(0xf8fafc,1.0),
-            hover_bg: ui.Color.from_rgb(0xe2e8f0,1.0),
-            border: ui.Color.from_rgb(0xb8c5d5,1.0),
-            accent: ui.Color.from_rgb(0x075985,1.0),
-            accent_soft: ui.Color.from_rgb(0xe0f2fe,1.0),
-            text: ui.Color.from_rgb(0x182536,1.0),
-            muted: ui.Color.from_rgb(0x475569,1.0),
-            success: ui.Color.from_rgb(0x166534,1.0),
-            danger: ui.Color.from_rgb(0x991b1b,1.0),
-            danger_soft: ui.Color.from_rgb(0xfee2e2,1.0),
-            warn: ui.Color.from_rgb(0x854d0e,1.0)
+            window_bg: ui.Color.from_rgb(0xf1f5f9, 1.0),
+            panel_bg: ui.Color.from_rgb(0xffffff, 1.0),
+            surface_bg: ui.Color.from_rgb(0xf8fafc, 1.0),
+            hover_bg: ui.Color.from_rgb(0xdbeafe, 1.0),
+            accent_hover_bg: ui.Color.from_rgb(0xbae6fd, 1.0),
+            field_focus_bg: ui.Color.from_rgb(0xffffff, 1.0),
+            border: ui.Color.from_rgb(0xb8c5d5, 1.0),
+            hover_border: ui.Color.from_rgb(0x64748b, 1.0),
+            focus_border: ui.Color.from_rgb(0x0284c7, 1.0),
+            accent: ui.Color.from_rgb(0x075985, 1.0),
+            accent_soft: ui.Color.from_rgb(0xe0f2fe, 1.0),
+            switch_off_bg: ui.Color.from_rgb(0xcbd5e1, 1.0),
+            switch_off_border: ui.Color.from_rgb(0x94a3b8, 1.0),
+            switch_knob: ui.Color.from_rgb(0xffffff, 1.0),
+            switch_knob_border: ui.Color.from_rgb(0x64748b, 0.45),
+            text: ui.Color.from_rgb(0x182536, 1.0),
+            muted: ui.Color.from_rgb(0x475569, 1.0),
+            placeholder: ui.Color.from_rgb(0x7c8ba1, 1.0),
+            success: ui.Color.from_rgb(0x166534, 1.0),
+            danger: ui.Color.from_rgb(0x991b1b, 1.0),
+            danger_soft: ui.Color.from_rgb(0xfee2e2, 1.0),
+            danger_hover_bg: ui.Color.from_rgb(0xfecaca, 1.0),
+            warn: ui.Color.from_rgb(0x854d0e, 1.0),
         },
     }
 }
 
-priv fn input_field_spec(colors: Palette, mut v: ui.View<Msg>, w: ui.Sizing) -> ui.FieldSpec {
+priv fn input_field_spec(colors: Palette, mut v: ui.View<Msg>, empty: bool, height: f32) -> ui.FieldSpec {
     let st = v.style(
-        ui.Style.plain()
-            .with_bg(colors.window_bg)
-            .with_border(1.0, colors.border)
-            .with_color(colors.text)
-            .with_radius(6.0)
-            .with_pad_xy(10.0, 6.0)
-            .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+        ui.Style {
+            hover_bg: .Some(colors.surface_bg),
+            pressed_bg: .Some(colors.field_focus_bg),
+            hover_border: .Some(colors.hover_border),
+            pressed_border: .Some(colors.focus_border),
+            caret_ink: .Some(colors.accent),
+            ..ui.Style.plain()
+                .with_bg(colors.window_bg)
+                .with_border(1.5, colors.border)
+                .with_color(if empty { colors.placeholder } else { colors.text })
+                .with_radius(6.0)
+                .with_pad_xy(10.0, 4.0)
+                .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+        }
     )
-    ui.FieldSpec { w, h: .Fixed { pt: 32.0 }, style: st }
+    ui.FieldSpec { w: .Fill, h: .Fixed { pt: height }, style: st }
 }
 
 priv fn draw_capture_action(colors: Palette, mut v: ui.View<Msg>,
@@ -722,11 +873,12 @@ priv fn draw_capture_action(colors: Palette, mut v: ui.View<Msg>,
             hover_bg: .Some(colors.hover_bg),
             pressed_bg: .Some(colors.accent_soft),
             hover_border: .Some(colors.accent),
+            pressed_border: .Some(colors.focus_border),
             ..ui.Style.plain()
                 .with_bg(colors.surface_bg)
-                .with_border(1.0, colors.border)
+                .with_border(1.5, colors.border)
                 .with_radius(8.0)
-                .with_pad_xy(14.0, 10.0)
+                .with_pad_xy(12.0, 8.0)
         }
     )
     let title_st = v.style(
@@ -739,7 +891,7 @@ priv fn draw_capture_action(colors: Palette, mut v: ui.View<Msg>,
             .with_font(ui.Font.sized(11.0, ui.FACE_MONO))
             .with_color(colors.accent)
     )
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_hover }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(58.0), gap: 4.0, justify: .Center, style: card_hover }) { mut v =>
         v.on_click(move msg)
         v.text("label", title, title_st)
         v.text("hotkey", hint, key_st)
@@ -755,12 +907,19 @@ priv fn draw_tab_button(colors: Palette, mut v: ui.View<Msg>,
     let bg = if active { colors.accent_soft } else { colors.surface_bg }
     let border = if active { colors.accent } else { colors.border }
     let fg = if active { colors.accent } else { colors.muted }
+    let hover_bg = if active { colors.accent_hover_bg } else { colors.hover_bg }
+    let pressed_bg = if active { colors.accent_hover_bg } else { colors.accent_soft }
+    let hover_border = if active { colors.focus_border } else { colors.accent }
     let st = v.style(
         ui.Style {
-            hover_bg: .Some(colors.hover_bg),
+            hover_bg: .Some(hover_bg),
+            pressed_bg: .Some(pressed_bg),
+            hover_border: .Some(hover_border),
+            pressed_border: .Some(colors.focus_border),
+            hover_color: .Some(colors.text),
             ..ui.Style.plain()
                 .with_bg(bg)
-                .with_border(1.0, border)
+                .with_border(1.5, border)
                 .with_color(fg)
                 .with_radius(6.0)
                 .with_pad_xy(12.0, 5.0)
@@ -768,6 +927,57 @@ priv fn draw_tab_button(colors: Palette, mut v: ui.View<Msg>,
         }
     )
     v.button_styled(key, label, st, move msg)
+}
+
+priv fn button_style(
+    colors: Palette,
+    mut v: ui.View<Msg>,
+    bg: ui.Color,
+    border: ui.Color,
+    fg: ui.Color,
+    pad_x: f32,
+    pad_y: f32,
+    font_size: f32,
+) -> ui.StyleId {
+    let is_accent = bg == colors.accent_soft
+    let is_danger = bg == colors.danger_soft || border == colors.danger
+    let hover_bg = if is_danger {
+        colors.danger_hover_bg
+    } else if is_accent {
+        colors.accent_hover_bg
+    } else {
+        colors.hover_bg
+    }
+    let pressed_bg = if is_danger {
+        colors.danger_hover_bg
+    } else if is_accent {
+        colors.accent_hover_bg
+    } else {
+        colors.accent_soft
+    }
+    let hover_border = if is_danger {
+        colors.danger
+    } else if is_accent {
+        colors.focus_border
+    } else {
+        colors.accent
+    }
+    let pressed_border = if is_danger { colors.danger } else { colors.focus_border }
+    v.style(
+        ui.Style {
+            hover_bg: .Some(hover_bg),
+            pressed_bg: .Some(pressed_bg),
+            hover_border: .Some(hover_border),
+            pressed_border: .Some(pressed_border),
+            ..ui.Style.plain()
+                .with_bg(bg)
+                .with_border(1.5, border)
+                .with_color(fg)
+                .with_radius(6.0)
+                .with_pad_xy(pad_x, pad_y)
+                .with_font(ui.Font.sized(font_size, ui.FACE_MEDIUM))
+        }
+    )
 }
 
 priv fn draw_action_button(colors: Palette, mut v: ui.View<Msg>,
@@ -778,18 +988,19 @@ priv fn draw_action_button(colors: Palette, mut v: ui.View<Msg>,
     fg: ui.Color,
     move msg: Msg,
 ) {
-    let st = v.style(
-        ui.Style {
-            hover_bg: .Some(colors.hover_bg),
-            ..ui.Style.plain()
-                .with_bg(bg)
-                .with_border(1.0, border)
-                .with_color(fg)
-                .with_radius(6.0)
-                .with_pad_xy(12.0, 6.0)
-                .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
-        }
-    )
+    let st = button_style(colors, mut v, bg, border, fg, 12.0, 6.0, 12.0)
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn draw_compact_button(colors: Palette, mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg: ui.Color,
+    border: ui.Color,
+    fg: ui.Color,
+    move msg: Msg,
+) {
+    let st = button_style(colors, mut v, bg, border, fg, 8.0, 3.0, 11.5)
     v.button_styled(key, label, st, move msg)
 }
 
@@ -809,7 +1020,7 @@ priv fn draw_header(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
             .with_bg(colors.panel_bg)
             .with_border(1.0, colors.border)
             .with_radius(8.0)
-            .with_pad_xy(16.0, 12.0)
+            .with_pad_xy(16.0, 10.0)
     )
     v.row("header", ui.Box { h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: header_st }) { mut v =>
         v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Baseline }) { mut v =>
@@ -825,27 +1036,54 @@ priv fn draw_header(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_recording_card(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
+    let card_bg = if s.is_recording { colors.danger_soft } else { colors.surface_bg }
+    let card_border = if s.is_recording { colors.danger } else { colors.border }
+    let card_st = v.style(
+        ui.Style.plain()
+            .with_bg(card_bg)
+            .with_border(1.5, card_border)
+            .with_radius(8.0)
+            .with_pad_xy(12.0, 8.0)
+    )
+    let key_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.0, ui.FACE_MONO))
+            .with_color(if s.is_recording { colors.danger } else { colors.accent })
+    )
+    let format = if s.recording_format == "gif" { "GIF" } else { "MP4" }
+    let hint = if s.config.record_hotkey.trim().is_empty() { "No hotkey" } else { s.config.record_hotkey }
+    v.col("recording", ui.Box { w: .Fill, h: .Fixed(58.0), gap: 4.0, justify: .Center, style: card_st }) { mut v =>
+        v.row("controls", ui.Box { h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let label = if s.is_recording { "Stop Recording" } else { "Start Recording" }
+            let btn_bg = if s.is_recording { colors.danger_soft } else { colors.accent_soft }
+            let btn_border = if s.is_recording { colors.danger } else { colors.accent }
+            let btn_fg = if s.is_recording { colors.danger } else { colors.accent }
+            draw_compact_button(colors, mut v, "toggle_recording", label, btn_bg, btn_border, btn_fg, .ToggleRecording)
+            if s.is_recording {
+                draw_compact_button(colors, mut v, "cancel_recording", "Cancel", colors.panel_bg, colors.danger, colors.danger, .CancelRecording)
+            } else {
+                draw_compact_button(colors, mut v, "recording_format", format, colors.panel_bg, colors.border, colors.text, .ToggleRecordingFormat)
+            }
+        }
+        if s.is_recording {
+            let live_meta = if s.recording_elapsed.trim().is_empty() {
+                "Recording $format"
+            } else {
+                "Recording $format  |  ${s.recording_elapsed}"
+            }
+            v.text("elapsed", live_meta, key_st)
+        } else {
+            v.text("recording_hotkey", hint, key_st)
+        }
+    }
+}
+
 priv fn draw_capture_bar(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
     v.row("capture_bar", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
         draw_capture_action(colors, mut v, "act_region", "Region Capture", s.config.region_hotkey, .TriggerRegionCapture)
         draw_capture_action(colors, mut v, "act_scrolling", "Scrolling Capture", s.config.scrolling_hotkey, .TriggerScrollingCapture)
-    }
-}
-
-priv fn draw_recording_bar(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
-    let meta = v.style(ui.Style.plain().with_color(colors.muted).with_font(ui.Font.sized(11.5,ui.FACE_MEDIUM)))
-    v.row("recording",ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        let label = if s.is_recording { "Stop Recording" } else { "Start Recording" }
-        draw_action_button(colors,mut v,"toggle_recording",label,colors.accent_soft,colors.accent,colors.accent,.ToggleRecording)
-        let format = if s.recording_format == "gif" { "GIF" } else { "MP4" }
-        if s.is_recording {
-            v.text("format",format,meta)
-            v.text("elapsed",s.recording_elapsed,meta)
-            draw_action_button(colors,mut v,"cancel_recording","Cancel Recording",colors.danger_soft,colors.danger,colors.danger,.CancelRecording)
-        } else {
-            draw_tab_button(colors,mut v,"recording_format",format,false,.ToggleRecordingFormat)
-            v.text("recording_hotkey",s.config.record_hotkey,meta)
-        }
+        draw_recording_card(s, colors, mut v)
     }
 }
 
@@ -856,12 +1094,16 @@ priv fn draw_history_row(colors: Palette, mut v: ui.View<Msg>,
 ) {
     let bg = if selected { colors.accent_soft } else { colors.surface_bg }
     let border = if selected { colors.accent } else { colors.border }
+    let hover_bg = if selected { colors.accent_hover_bg } else { colors.hover_bg }
     let row_st = v.style(
         ui.Style {
-            hover_bg: .Some(colors.hover_bg),
+            hover_bg: .Some(hover_bg),
+            pressed_bg: .Some(colors.accent_hover_bg),
+            hover_border: .Some(colors.accent),
+            pressed_border: .Some(colors.focus_border),
             ..ui.Style.plain()
                 .with_bg(bg)
-                .with_border(1.0, border)
+                .with_border(1.5, border)
                 .with_radius(7.0)
                 .with_pad_xy(12.0, 9.0)
         }
@@ -878,8 +1120,8 @@ priv fn draw_history_row(colors: Palette, mut v: ui.View<Msg>,
     )
     let badge_st = v.style(
         ui.Style.plain()
-            .with_bg(colors.panel_bg)
-            .with_border(1.0, colors.border)
+            .with_bg(colors.accent_soft)
+            .with_border(1.0, colors.accent)
             .with_radius(4.0)
             .with_pad_xy(6.0, 2.0)
             .with_font(ui.Font.sized(10.5, ui.FACE_MEDIUM))
@@ -893,8 +1135,8 @@ priv fn draw_history_row(colors: Palette, mut v: ui.View<Msg>,
     v.col_ix(ix, ui.Box { h: .Hug, gap: 3.0, style: row_st }) { mut v =>
         v.on_click(.SelectItem { id: item.id })
         v.row("top", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("kind",item.kind_label,badge_st)
-            v.text_box("title",item.title,.Fill,.Fixed(18.0),title_st)
+            v.text("kind", item.kind_label, badge_st)
+            v.text_box("title", item.title, .Fill, .Fixed(18.0), title_st)
         }
         v.text_box("meta", "${item.dimensions_label}  |  ${item.timestamp_label}", .Fill, .Fixed(16.0), meta_st)
         v.text_box("path", item.file_path, .Fill, .Fixed(16.0), meta_st)
@@ -904,7 +1146,15 @@ priv fn draw_history_row(colors: Palette, mut v: ui.View<Msg>,
     }
 }
 
-priv fn draw_detail_kv(colors: Palette, mut v: ui.View<Msg>, key: str, label: str, value: str, value_color: ui.Color) {
+priv fn draw_detail_kv(
+    colors: Palette,
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    value_color: ui.Color,
+    wrap_chars: u64,
+) {
     let label_st = v.style(
         ui.Style.plain()
             .with_font(ui.Font.sized(11.0, ui.FACE_MEDIUM))
@@ -917,7 +1167,16 @@ priv fn draw_detail_kv(colors: Palette, mut v: ui.View<Msg>, key: str, label: st
     )
     v.col(key, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
         v.text("k", label, label_st)
-        v.text_box("v", value, .Fill, .Fixed(16.0), val_st)
+        if wrap_chars == 0 {
+            v.text_box("v", value, .Fill, .Fixed(16.0), val_st)
+        } else {
+            let lines = wrap_display_lines(value, wrap_chars)
+            v.col("v", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                for i in 0..lines.len() {
+                    v.text_box("line_$i", lines[i], .Fill, .Fixed(15.0), val_st)
+                }
+            }
+        }
     }
 }
 
@@ -941,28 +1200,30 @@ priv fn draw_history_inspector(s: ShellState, colors: Palette, mut v: ui.View<Ms
     )
     let badge_st = v.style(
         ui.Style.plain()
-            .with_bg(colors.panel_bg)
-            .with_border(1.0, colors.border)
+            .with_bg(colors.accent_soft)
+            .with_border(1.0, colors.accent)
             .with_radius(4.0)
             .with_pad_xy(6.0, 2.0)
             .with_font(ui.Font.sized(10.5, ui.FACE_MEDIUM))
             .with_color(colors.accent)
     )
-    let inspector_width = if v.width() < 800.0 { 244.0 } else { 320.0 }
+    let divider_st = v.style(ui.Style.plain().with_bg(colors.border))
+    let inspector_width: f32 = if v.width() < 800.0 { 244.0 } else { 320.0 }
+    let wrap_chars: u64 = if inspector_width < 280.0 { 28 } else { 38 }
     v.col("inspector", ui.Box { w: .Fixed(inspector_width), h: .Fill, gap: 6.0, style: card_st }) { mut v =>
         v.text("heading", "Details", heading_st)
         match selected_item(s) {
             .Some(item) => {
-                v.scroll("details",ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                v.scroll("details", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
                     v.row("title_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("kind",item.kind_label,badge_st)
-                        v.text_box("title",item.title,.Fill,.Fixed(18.0),heading_st)
+                        v.text("kind", item.kind_label, badge_st)
+                        v.text_box("title", item.title, .Fill, .Fixed(18.0), heading_st)
                     }
-                    draw_detail_kv(colors,mut v,"ts","Timestamp",item.timestamp_label,colors.text)
-                    draw_detail_kv(colors,mut v,"dim","Dimensions",item.dimensions_label,colors.text)
-                    draw_detail_kv(colors,mut v,"path","File Path",item.file_path,colors.text)
+                    draw_detail_kv(colors, mut v, "ts", "Timestamp", item.timestamp_label, colors.text, 0)
+                    draw_detail_kv(colors, mut v, "dim", "Dimensions", item.dimensions_label, colors.text, 0)
+                    draw_detail_kv(colors, mut v, "path", "File Path", item.file_path, colors.text, wrap_chars)
                     if !item.remote_url.trim().is_empty() {
-                        draw_detail_kv(colors,mut v,"url","Remote URL",item.remote_url,colors.success)
+                        draw_detail_kv(colors, mut v, "url", "Remote URL", item.remote_url, colors.success, wrap_chars)
                     }
                 }
                 v.row("copy_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
@@ -971,17 +1232,20 @@ priv fn draw_history_inspector(s: ShellState, colors: Palette, mut v: ui.View<Ms
                 }
                 v.row("file_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
                     draw_action_button(colors, mut v, "btn_open_file", "Open File", colors.panel_bg, colors.border, colors.text, .OpenSelectedFile)
-                    draw_action_button(colors, mut v, "btn_delete", "Delete", colors.danger_soft, colors.danger, colors.danger, .DeleteSelected)
                 }
                 if can_upload(s) || !item.remote_url.trim().is_empty() {
                     v.row("remote_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
                         if can_upload(s) {
-                            draw_action_button(colors,mut v,"btn_upload","Upload to S3",colors.panel_bg,colors.border,colors.text,.UploadSelected)
+                            draw_action_button(colors, mut v, "btn_upload", "Upload to S3", colors.panel_bg, colors.border, colors.text, .UploadSelected)
                         }
                         if !item.remote_url.trim().is_empty() {
-                            draw_action_button(colors,mut v,"btn_copy_url","Copy URL",colors.panel_bg,colors.border,colors.text,.CopySelectedUrl)
+                            draw_action_button(colors, mut v, "btn_copy_url", "Copy URL", colors.panel_bg, colors.border, colors.text, .CopySelectedUrl)
                         }
                     }
+                }
+                v.rect("danger_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                v.row("remove_action", ui.Box { h: .Hug, justify: .End }) { mut v =>
+                    draw_action_button(colors, mut v, "btn_delete", "Remove from history", colors.danger_soft, colors.danger, colors.danger, .DeleteSelected)
                 }
             }
             .None => {
@@ -1012,7 +1276,7 @@ priv fn draw_history_panel(s: ShellState, colors: Palette, mut v: ui.View<Msg>) 
             .with_font(ui.Font.sized(14.5, ui.FACE_SEMIBOLD))
             .with_color(colors.text)
     )
-    let search_spec = input_field_spec(colors, mut v, .Fill)
+    let search_spec = input_field_spec(colors, mut v, s.search_query.is_empty(), 32.0)
     v.col("history_panel", ui.Box { h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
         v.row("filter_bar", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("filters", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -1062,21 +1326,72 @@ priv fn draw_labeled_field(colors: Palette, mut v: ui.View<Msg>,
             .with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM))
             .with_color(colors.muted)
     )
-    let spec = input_field_spec(colors, mut v, .Fill)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+    let spec = input_field_spec(colors, mut v, value.is_empty(), 28.0)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
         v.text("label", label, label_st)
         v.field("input", label, value, spec, send)
     }
 }
 
+priv fn draw_switch(colors: Palette, mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
+    v.stack(key, ui.Box { h: .Fixed(26.0) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let button_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 3.0, right: 48.0, bottom: 3.0 },
+            text_align: .Some(.Left),
+            hover_bg: .Some(colors.hover_bg),
+            pressed_bg: .Some(colors.accent_soft),
+            hover_border: .Some(colors.border),
+            pressed_border: .Some(colors.focus_border),
+            ..ui.Style.plain()
+                .with_bg(ui.Color.clear())
+                .with_border(1.5, ui.Color.clear())
+                .with_color(colors.text)
+                .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+                .with_radius(6.0)
+        })
+        let track_st = v.style(ui.Style {
+            corners: .Capsule,
+            bg: .Some(if checked { colors.accent } else { colors.switch_off_bg }),
+            focus_for: owner,
+            ..ui.Style.plain()
+                .with_border(1.0, if checked { colors.accent } else { colors.switch_off_border })
+                .with_pad_all(2.0)
+        })
+        let thumb_st = v.style(ui.Style {
+            corners: .Circle,
+            bg: .Some(colors.switch_knob),
+            shadow_blur: 2.0,
+            shadow_dy: 0.5,
+            shadow_alpha: 0.28,
+            ..ui.Style.plain().with_border(1.0, colors.switch_knob_border)
+        })
+        let ind_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 2.0, bottom: 0.0 },
+            ..ui.Style.plain()
+        })
+        v.button_box("action", label, .Fill, .Fill, button_st, move msg)
+        v.describe_switch(checked)
+        v.row("indicator", ui.Box { h: .Fill, justify: .End, align: .Center, style: ind_st }) { mut v =>
+            v.decorative()
+            v.row("track", ui.Box {
+                w: .Fixed(36.0), h: .Fixed(20.0), style: track_st,
+                justify: if checked { .End } else { .Start },
+                align: .Center,
+            }) { mut v =>
+                v.col("thumb", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: thumb_st }) { mut _v => }
+            }
+        }
+    }
+}
+
 priv fn draw_settings_panel(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
-    let kit_theme: ui.tokens.Theme = if s.theme is .Dark { .Dark } else { .Light }
     let panel_st = v.style(
         ui.Style.plain()
             .with_bg(colors.panel_bg)
             .with_border(1.0, colors.border)
             .with_radius(8.0)
-            .with_pad_all(14.0)
+            .with_pad_all(12.0)
     )
     let section_st = v.style(
         ui.Style.plain()
@@ -1098,81 +1413,109 @@ priv fn draw_settings_panel(s: ShellState, colors: Palette, mut v: ui.View<Msg>)
             .with_bg(colors.danger_soft)
             .with_border(1.0, colors.danger)
             .with_radius(6.0)
-            .with_pad_xy(12.0, 8.0)
+            .with_pad_xy(10.0, 4.0)
     )
     let error_st = v.style(
         ui.Style.plain()
             .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
             .with_color(colors.danger)
     )
+    let rail_st = v.style(
+        ui.Style {
+            corners: .Capsule,
+            bg: .Some(colors.surface_bg),
+            ..ui.Style.plain().with_border(1.0, colors.border).with_pad_all(1.0)
+        }
+    )
+    let rail_thumb_st = v.style(
+        ui.Style {
+            corners: .Capsule,
+            bg: .Some(colors.muted),
+            ..ui.Style.plain()
+        }
+    )
     let dirty = is_settings_dirty(s)
+    let compact_viewport = v.height() < 680.0
 
-    v.col("settings_panel", ui.Box { h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
-        v.scroll("settings_scroll", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-            v.text("storage_heading", "Storage & Clipboard", section_st)
-            v.row("folder_row", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
-                draw_labeled_field(colors, mut v, "save_folder", "Save Folder", s.draft.save_folder) { move value =>
-                    .SetSaveFolder { value: move value }
+    v.col("settings_panel", ui.Box { h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
+        v.row("settings_body", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                v.text("storage_heading", "Capture & Storage", section_st)
+                v.row("folder_row", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
+                    draw_labeled_field(colors, mut v, "save_folder", "Save Folder", s.draft.save_folder) { move value =>
+                        .SetSaveFolder { value: move value }
+                    }
+                    draw_action_button(colors, mut v, "open_folder", "Open Folder", colors.surface_bg, colors.border, colors.text, .OpenSaveFolder)
                 }
-                draw_action_button(colors, mut v, "open_folder", "Open Folder", colors.surface_bg, colors.border, colors.text, .OpenSaveFolder)
-            }
-            v.row("clipboard_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.switch(mut v, "copy_clipboard", "Copy captures to clipboard", s.draft.copy_to_clipboard, .ToggleCopyToClipboard, kit_theme)
-            }
+                v.row("clipboard_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_switch(colors, mut v, "copy_clipboard", "Copy captures to clipboard", s.draft.copy_to_clipboard, .ToggleCopyToClipboard)
+                }
 
-            v.spacer("s3_gap", .Fill, .Fixed { pt: 4.0 })
-            v.text("s3_heading", "S3 Upload", section_st)
-            v.row("s3_toggle_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.switch(mut v, "s3_enabled", "Enable S3 upload", s.draft.s3_enabled, .ToggleS3Enabled, kit_theme)
-            }
-            v.text("s3_creds_hint", "Credentials read from SHAREX_S3_ACCESS_KEY_ID and SHAREX_S3_SECRET_ACCESS_KEY", hint_st)
-            v.row("s3_row_1", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
-                draw_labeled_field(colors, mut v, "s3_bucket", "Bucket", s.draft.s3_bucket) { move value =>
-                    .SetS3Bucket { value: move value }
+                v.spacer("s3_gap", .Fill, .Fixed { pt: 2.0 })
+                v.text("s3_heading", "Amazon S3", section_st)
+                v.row("s3_toggle_row", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_switch(colors, mut v, "s3_enabled", "Enable S3 upload", s.draft.s3_enabled, .ToggleS3Enabled)
                 }
-                draw_labeled_field(colors, mut v, "s3_region", "Region", s.draft.s3_region) { move value =>
-                    .SetS3Region { value: move value }
+                v.text("s3_creds_hint", "Credentials read from SHAREX_S3_ACCESS_KEY_ID and SHAREX_S3_SECRET_ACCESS_KEY", hint_st)
+                v.row("s3_row_1", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_labeled_field(colors, mut v, "s3_bucket", "Bucket", s.draft.s3_bucket) { move value =>
+                        .SetS3Bucket { value: move value }
+                    }
+                    draw_labeled_field(colors, mut v, "s3_region", "Region", s.draft.s3_region) { move value =>
+                        .SetS3Region { value: move value }
+                    }
                 }
-            }
-            v.row("s3_row_2", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
-                draw_labeled_field(colors, mut v, "s3_endpoint", "Endpoint", s.draft.s3_endpoint) { move value =>
-                    .SetS3Endpoint { value: move value }
+                v.row("s3_row_2", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_labeled_field(colors, mut v, "s3_endpoint", "Endpoint", s.draft.s3_endpoint) { move value =>
+                        .SetS3Endpoint { value: move value }
+                    }
+                    draw_labeled_field(colors, mut v, "s3_prefix", "Object Prefix", s.draft.s3_prefix) { move value =>
+                        .SetS3Prefix { value: move value }
+                    }
                 }
-                draw_labeled_field(colors, mut v, "s3_prefix", "Object Prefix", s.draft.s3_prefix) { move value =>
-                    .SetS3Prefix { value: move value }
+                v.row("s3_row_3", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
+                    draw_labeled_field(colors, mut v, "s3_domain", "Custom Domain", s.draft.s3_custom_domain) { move value =>
+                        .SetS3CustomDomain { value: move value }
+                    }
+                    draw_switch(colors, mut v, "s3_path_style", "Use path-style URLs", s.draft.s3_path_style, .ToggleS3PathStyle)
                 }
-            }
-            v.row("s3_row_3", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
-                draw_labeled_field(colors, mut v, "s3_domain", "Custom Domain", s.draft.s3_custom_domain) { move value =>
-                    .SetS3CustomDomain { value: move value }
-                }
-                ui.kit.switch(mut v, "s3_path_style", "Use path-style URLs", s.draft.s3_path_style, .ToggleS3PathStyle, kit_theme)
-            }
 
-            v.spacer("hk_gap", .Fill, .Fixed { pt: 4.0 })
-            v.text("hotkeys_heading", "Hotkeys", section_st)
-            v.row("hk_row", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
-                draw_labeled_field(colors, mut v, "hk_region", "Region Capture", s.draft.region_hotkey) { move value =>
-                    .SetRegionHotkey { value: move value }
+                v.spacer("hk_gap", .Fill, .Fixed { pt: 2.0 })
+                v.text("hotkeys_heading", "Hotkeys", section_st)
+                v.row("hk_row", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_labeled_field(colors, mut v, "hk_region", "Region Capture", s.draft.region_hotkey) { move value =>
+                        .SetRegionHotkey { value: move value }
+                    }
+                    draw_labeled_field(colors, mut v, "hk_scrolling", "Scrolling Capture", s.draft.scrolling_hotkey) { move value =>
+                        .SetScrollingHotkey { value: move value }
+                    }
+                    draw_labeled_field(colors, mut v, "hk_record", "Record GIF/MP4", s.draft.record_hotkey) { move value =>
+                        .SetRecordHotkey { value: move value }
+                    }
                 }
-                draw_labeled_field(colors, mut v, "hk_scrolling", "Scrolling Capture", s.draft.scrolling_hotkey) { move value =>
-                    .SetScrollingHotkey { value: move value }
-                }
-                draw_labeled_field(colors, mut v, "hk_record", "Record GIF/MP4", s.draft.record_hotkey) { move value =>
-                    .SetRecordHotkey { value: move value }
+            }
+            if compact_viewport {
+                v.col("scroll_cue", ui.Box { w: .Fixed(6.0), h: .Fill, style: rail_st }) { mut v =>
+                    v.decorative()
+                    v.rect("thumb", ui.Box { w: .Fill, h: .Fixed(48.0), style: rail_thumb_st })
                 }
             }
         }
         if !s.settings_error.trim().is_empty() {
             v.row("settings_error", ui.Box { h: .Hug, gap: 8.0, style: error_box_st }) { mut v =>
-                v.text("error_text", s.settings_error, error_st)
+                v.text_box("error_text", s.settings_error, .Fill, .Hug, error_st)
             }
         }
         v.row("settings_actions", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            if dirty {
-                v.text("dirty_hint", "Unsaved changes", dirty_st)
-            } else {
-                v.text("saved_hint", "All changes saved", hint_st)
+            v.row("footer_hints", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if dirty {
+                    v.text("dirty_hint", "Unsaved changes", dirty_st)
+                } else {
+                    v.text("saved_hint", "All changes saved", hint_st)
+                }
+                if compact_viewport {
+                    v.text("scroll_hint", "Scroll to view all sections", hint_st)
+                }
             }
             v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 draw_action_button(colors, mut v, "btn_reset", "Reset", colors.surface_bg, colors.border, colors.text, .ResetSettingsDraft)
@@ -1183,21 +1526,42 @@ priv fn draw_settings_panel(s: ShellState, colors: Palette, mut v: ui.View<Msg>)
 }
 
 priv fn draw_status_bar(s: ShellState, colors: Palette, mut v: ui.View<Msg>) {
+    let tone = status_tone(s.status_text)
+    let bar_border = match tone {
+        .Error => colors.danger
+        .Warning => colors.warn
+        .Normal => colors.border
+    }
+    let text_color = match tone {
+        .Error => colors.danger
+        .Warning => colors.warn
+        .Normal => colors.muted
+    }
+    let text_face = match tone {
+        .Normal => ui.FACE_REGULAR
+        .Warning => ui.FACE_MEDIUM
+        .Error => ui.FACE_MEDIUM
+    }
     let bar_st = v.style(
         ui.Style.plain()
             .with_bg(colors.panel_bg)
-            .with_border(1.0, colors.border)
+            .with_border(1.0, bar_border)
             .with_radius(6.0)
             .with_pad_xy(12.0, 6.0)
     )
-    let st = v.style(
+    let status_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(11.5, text_face))
+            .with_color(text_color)
+    )
+    let summary_st = v.style(
         ui.Style.plain()
             .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
             .with_color(colors.muted)
     )
     v.row("status_bar", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
-        v.text_box("status_text", s.status_text, .Fill, .Fixed(16.0), st)
-        v.text("summary", "${s.config.items.len()} total", st)
+        v.text_box("status_text", s.status_text, .Fill, .Fixed(16.0), status_st)
+        v.text("summary", "${s.config.items.len()} total", summary_st)
     }
 }
 
@@ -1209,10 +1573,9 @@ pub fn draw(s: ShellState, mut v: ui.View<Msg>) {
             .with_bg(colors.window_bg)
             .with_pad_all(14.0)
     )
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
         draw_header(s, colors, mut v)
         draw_capture_bar(s, colors, mut v)
-        draw_recording_bar(s, colors, mut v)
         match s.panel {
             .History => draw_history_panel(s, colors, mut v)
             .Settings => draw_settings_panel(s, colors, mut v)

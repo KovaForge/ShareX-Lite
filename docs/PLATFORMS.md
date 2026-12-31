@@ -4,8 +4,8 @@ ShareX-Lite targets Linux (Wayland and X11), Windows, and macOS from one Blood c
 
 | Capability | Linux (Wayland / X11) | Windows | macOS |
 |---|---|---|---|
-| Core settings, storage, SQLite history | Verified (`blood test` 158/158) | Verified (`145/145` + CLI smoke) | Blocked on Intel host (needs `macos-arm64` runner) |
-| Unified main window (`ui` / `ui.app`) | Verified (`wgpu-native` `v29.0.1.1` + isolated visual QA) | Builds native D3D12/DirectComposition (`7.60 MiB`, no `wgpu-native` DLL); GUI unverified outside SSH Session 0 | Blood Metal/AppKit unverified (needs Apple Silicon runner) |
+| Core settings, storage, SQLite history | Verified (`blood test` 161/161) | Verified (`156/156` on branch + CLI smoke) | Blocked on Intel host (needs `macos-arm64` runner) |
+| Unified main window (`ui` / `ui.app`) | Verified (`wgpu-native` `v29.0.1.1` + isolated visual QA) | Builds native D3D12/DirectComposition (`7.78 MiB`, no `wgpu-native` DLL); GUI unverified outside SSH Session 0 | Blood Metal/AppKit unverified (needs Apple Silicon runner) |
 | Frozen region overlay + annotations | Implemented & tested (1080p r=8 blur 11.1 to 13.5 ms); live compositor capture unverified on isolated QA screen | Implemented; interactive GUI unverified | Blocked in pinned `ShareX/blood` (`25bc0c99d258` capture/cover stubs) |
 | Scrolling capture | Implemented & unit-tested (`pkg/scrolling` + wheel injection) | Implemented; interactive GUI unverified | Blocked in pinned `ShareX/blood` (`25bc0c99d258` wheel stub) |
 | Video recording (GIF / MP4) | Verified (`ffmpeg` live tests + Wayland DMA-BUF VAAPI/x264 `wf-recorder` plans, async stop, staged no-clobber publish) | Implemented (`ffmpeg` + `ddagrab`/Nvenc plans); live GUI recording unverified | Planned (`avfoundation` + VideoToolbox); unverified |

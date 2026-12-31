@@ -432,3 +432,28 @@ test "a region on the densest display keeps canvas pixels" {
     let image = accept(mut dense)?
     assert image.width == 50 && image.height == 50 && image.pixels[0] == 7
 }
+
+test "a pixelate over the whole selection reaches every output edge" {
+    let bad: Vec<i64> = []
+    for size in 40i64..48 {
+        let s = mixed()?
+        let end = on_canvas(20+size)
+        rectangle(mut s,25,25,end-25,end-25)
+        let _ = dispatch(mut s,.Action(.Tool(.Pixelate)))
+        rectangle(mut s,25,25,end-25,end-25)
+        assert s.history.len() == 1
+        let image = accept(mut s)?
+        let right: u64 = 0
+        let bottom: u64 = 0
+        for y in 0..image.height {
+            let at = (y*image.width+image.width-1)*4
+            if image.pixels[at] == (20+image.width-1).to_u8() && image.pixels[at+1] == (20+y).to_u8() { right += 1 }
+        }
+        for x in 0..image.width {
+            let at = ((image.height-1)*image.width+x)*4
+            if image.pixels[at] == (20+x).to_u8() && image.pixels[at+1] == (20+image.height-1).to_u8() { bottom += 1 }
+        }
+        if right > image.height/2 || bottom > image.width/2 { bad.push(size) }
+    }
+    assert bad == []
+}

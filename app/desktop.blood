@@ -371,6 +371,12 @@ priv fn shutdown_desktop(move desk: Desktop) needs { std.sys.Fs, std.sys.Process
     }
 }
 
+/// True when a press on one cover has to bring the keyboard with it. Windows never moves the
+/// keyboard to a clicked cover, so typed text would go to the cover on another display.
+pub fn cover_takes_keyboard(os: std.os.Os, msg: overlay.CoverMsg) -> bool {
+    os is .Windows && msg is .Down { .. }
+}
+
 pub fn run_desktop(move app: AppState) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
         ui.WindowHost, ui.ScreenHost, ui.InputHost, ui.NotifyHost, ui.GlobalShortcutsHost, ui.TrayHost, ui.RaiseHost, ui.desktop.Host } {
@@ -491,15 +497,20 @@ pub fn run_desktop(move app: AppState) -> u8
                                 .NativeShortcut { id } => {
                                     if native_shortcut_msg(id) is .Some(m) { shell_message(mut desk, move m) }
                                 }
-                                .Cover { index, value } => match move cover_outcome(mut desk, index, move value) {
-                                    .Active => {}
-                                    .Cancelled => {
-                                        close_covers(mut desk, mut runner)
-                                        ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
+                                .Cover { index, value } => {
+                                    if cover_takes_keyboard(std.os.target(), value) {
+                                        let _ = ui.raise_handle(runner.window_handle(.Cover { index }))
                                     }
-                                    .Confirmed { area, image, output } => {
-                                        if desk.app.pick is .Some(task) { confirm_area(mut desk, task, area, move image, output) }
-                                        close_covers(mut desk, mut runner)
+                                    match move cover_outcome(mut desk, index, move value) {
+                                        .Active => {}
+                                        .Cancelled => {
+                                            close_covers(mut desk, mut runner)
+                                            ui_shell.set_status(mut desk.app.shell, "Capture cancelled")
+                                        }
+                                        .Confirmed { area, image, output } => {
+                                            if desk.app.pick is .Some(task) { confirm_area(mut desk, task, area, move image, output) }
+                                            close_covers(mut desk, mut runner)
+                                        }
                                     }
                                 }
                                 .CancelCover => {

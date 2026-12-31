@@ -259,13 +259,13 @@ pub fn set_status(mut s: ShellState, text: str) {
     s.status_text = text.clone()
 }
 
-/// Updates the recording bar after the recorder confirms its actual state.
 /// A recording was launched but has not captured a frame yet. Stop and Cancel stay available.
 pub fn set_recording_starting(mut s: ShellState) {
     set_recording_state(mut s,true,"")
     s.recording_starting = true
 }
 
+/// Updates the recording bar after the recorder confirms its actual state.
 pub fn set_recording_state(mut s: ShellState, active: bool, elapsed: str) {
     s.is_recording = active
     s.recording_starting = false

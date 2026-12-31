@@ -11,7 +11,7 @@ ShareX-Lite targets Linux (Wayland and X11), Windows, and macOS from one Blood c
 | Video recording (GIF / MP4) | Verified (`ffmpeg` live tests + Wayland DMA-BUF VAAPI/x264 `wf-recorder` plans, async stop, staged no-clobber publish) | Verified (`ffmpeg` `gdigrab` with x264, and GIF); `ddagrab`/Nvenc plans not run | Planned (`avfoundation` + VideoToolbox); unverified |
 | Amazon S3 upload (OS TLS) | Implemented & tested (async `curl --disable --config -`, sanitized env, redacted errors); live bucket upload requires user creds | Implemented (`curl.exe` OS TLS); live bucket upload unverified | Implemented (`curl` OS TLS); unverified |
 | Clipboard copy | Verified (`wl-copy` / `wl-paste` on Wayland, `xclip` on X11) | Verified for images (`ui.desktop`); `clip` fallback not run | Implemented (`pbcopy` / `osascript`); unverified |
-| Global hotkeys & system tray | Implemented (Wayland Portal shortcuts + X11 native + tray menu) | Hotkeys verified (Win32 native, custom keys); tray menu unverified | Implemented (AppKit hotkeys + tray); unverified |
+| Global hotkeys & system tray | Implemented (Wayland Portal shortcuts + X11 native + tray menu) | Hotkeys verified (Win32 native, custom keys); tray menu verified for opening, Region Capture and Quit | Implemented (AppKit hotkeys + tray); unverified |
 
 ## Platform Notes & Known Blockers
 

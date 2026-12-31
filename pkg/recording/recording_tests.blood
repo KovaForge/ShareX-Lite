@@ -15,6 +15,8 @@ test "X11 software MP4 arguments" {
     assert p.capture.args == expected
     assert p.after_stop.is_empty() && p.temporary.is_empty()
     assert p.output_path == "my clip.mp4"
+    assert p.capture.ready == "Output #0"
+    assert plan(config(.Wayland))?.capture.ready.is_empty()
 }
 
 test "Windows capture devices and NVENC" {
@@ -240,6 +242,37 @@ test "live ffmpeg smoke test produces non-empty MP4 and palette GIF" {
         assert cancel_session.is_running()
         cancel(move cancel_session)?
         assert !std.sys.Fs.exists(cancel_path)?
+    }
+}
+
+test "live ffmpeg reports capturing only once its first frame arrives" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !ffmpeg_available() { return }
+        let dir = std.r#test.TempDir.with_prefix("sxl-rec-ready")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("slow.mp4")?
+        // The filter holds back the first 2 s of frames, like a capture source that is slow to open.
+        let plan = Plan {
+            capture: Command {
+                args: [
+                    "-n", "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-vf", "select='gte(n\\,20)'", "-pix_fmt", "yuv420p", "-c:v", "libx264", path.clone(),
+                ],
+                ready: "Output #0",
+            },
+            after_stop: [], temporary: [], output_path: path.clone(),
+        }
+        let started = std.sys.Clock.now()
+        let session = start(plan)?
+        std.sys.Clock.sleep(std.time.millis(500))
+        assert !session.is_capturing()
+        for _ in 0..300 {
+            if session.is_capturing() { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert session.is_capturing()
+        assert std.sys.Clock.now() - started >= 1_000_000_000
+        cancel(move session)?
     }
 }
 

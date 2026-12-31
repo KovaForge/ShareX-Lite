@@ -16,6 +16,8 @@ pub struct ScreenArea {
     // Physical pixels on the whole Windows desktop, where a GDI recorder reads.
     pub desk_x: i32 = 0
     pub desk_y: i32 = 0
+    pub desk_w: u32 = 0
+    pub desk_h: u32 = 0
     pub index: u32
 }
 
@@ -114,11 +116,19 @@ pub fn recording_format(format: str) -> recording.Format {
     if format == "gif" { .Gif } else { .Mp4 }
 }
 
-// Blood divides Windows display origins by the lowest scale in use. Halves go towards zero, so a
-// rounded origin never pushes a full-display area past the edge of the desktop.
-priv fn physical_origin(origin: i32, scale: f64) -> i64 {
-    let at = origin.to_f64() * scale
-    if at < 0.0 { (at + 0.5).floor().to_i64() } else { (at - 0.5).ceil().to_i64() }
+// Blood reports a Windows display origin as the physical one divided by the lowest scale in use and
+// rounded (halves away from zero), so more than one physical value can fit it. These are the values
+// nearest to and furthest from zero. Zero is the primary display, or a display aligned with it.
+priv fn nearest_origin(origin: i32, scale: f64) -> i64 {
+    if origin == 0 { return 0 }
+    let size = ((origin.to_f64().abs() - 0.5) * scale).ceil().to_i64()
+    if origin < 0 { -size } else { size }
+}
+
+priv fn furthest_origin(origin: i32, scale: f64) -> i64 {
+    if origin == 0 { return 0 }
+    let size = ((origin.to_f64().abs() + 0.5) * scale).ceil().to_i64() - 1
+    if origin < 0 { -size } else { size }
 }
 
 // The overlay uses the highest backing scale across all displays. Native
@@ -130,6 +140,15 @@ pub fn screen_area(shots: [ui.DisplayShot], area: region_select.Bounds) -> Optio
     for shot in shots {
         scale = std.num.max(scale, shot.scale)
         low = std.num.min(low, shot.scale)
+    }
+    // The right and bottom edges the Windows desktop is sure to reach.
+    let edge_x: i64 = 0
+    let edge_y: i64 = 0
+    for shot in shots {
+        let left = if shot.origin_x < 0 { furthest_origin(shot.origin_x, low) } else { nearest_origin(shot.origin_x, low) }
+        let top = if shot.origin_y < 0 { furthest_origin(shot.origin_y, low) } else { nearest_origin(shot.origin_y, low) }
+        edge_x = std.num.max(edge_x, left + shot.pixel_w.to_i64())
+        edge_y = std.num.max(edge_y, top + shot.pixel_h.to_i64())
     }
     for i in 0..shots.len {
         let shot = shots[i]
@@ -149,15 +168,21 @@ pub fn screen_area(shots: [ui.DisplayShot], area: region_select.Bounds) -> Optio
         let y = (dy * shot.height_pt).floor().to_i32()
         let px = (dx * shot.pixel_w.to_f64()).round().to_u32()
         let py = (dy * shot.pixel_h.to_f64()).round().to_u32()
+        let pw = (ex * shot.pixel_w.to_f64()).round().to_u32() - px
+        let ph = (ey * shot.pixel_h.to_f64()).round().to_u32() - py
+        // Starting nearest to zero never passes the left or top edge of the desktop.
+        let desk_x = nearest_origin(shot.origin_x, low) + px.to_i64()
+        let desk_y = nearest_origin(shot.origin_y, low) + py.to_i64()
         return .Some(ScreenArea {
             x: shot.origin_x + x, y: shot.origin_y + y,
             w: (ex * shot.width_pt).ceil().to_u32() - x.to_u32(),
             h: (ey * shot.height_pt).ceil().to_u32() - y.to_u32(),
             pixel_x: px, pixel_y: py,
-            pixel_w: (ex * shot.pixel_w.to_f64()).round().to_u32() - px,
-            pixel_h: (ey * shot.pixel_h.to_f64()).round().to_u32() - py,
-            desk_x: (physical_origin(shot.origin_x, low) + px.to_i64()).to_i32(),
-            desk_y: (physical_origin(shot.origin_y, low) + py.to_i64()).to_i32(),
+            pixel_w: pw, pixel_h: ph,
+            desk_x: desk_x.to_i32(),
+            desk_y: desk_y.to_i32(),
+            desk_w: std.num.min(pw.to_i64(), edge_x - desk_x).to_u32(),
+            desk_h: std.num.min(ph.to_i64(), edge_y - desk_y).to_u32(),
             index: i.to_u32(),
         })
     }
@@ -417,7 +442,7 @@ pub fn recording_config(area: ScreenArea, format: recording.Format, output: str,
             x: area.pixel_x.to_i64(), y: area.pixel_y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
         }
         .Windows => recording.Region {
-            x: area.desk_x.to_i64(), y: area.desk_y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
+            x: area.desk_x.to_i64(), y: area.desk_y.to_i64(), width: area.desk_w.to_i64(), height: area.desk_h.to_i64()
         }
         .X11 => recording.Region {
             x: area.x.to_i64(), y: area.y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()

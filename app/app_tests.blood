@@ -521,6 +521,7 @@ test "handle_ui_action persists settings, deletes history row, and requests live
             mut app,
             .SaveSettings {
                 save_folder: out_dir.clone(),
+                filename_pattern: "Shot_%h-%mi",
                 copy_to_clipboard: false,
                 s3_enabled: true,
                 s3_bucket: "my-shots",
@@ -541,6 +542,7 @@ test "handle_ui_action persists settings, deletes history row, and requests live
                 return
             }
         }
+        assert(persisted.filename_pattern == "Shot_%h-%mi")
         assert(!persisted.copy_image_to_clipboard)
         assert(persisted.s3.enabled)
         assert(persisted.s3.bucket == "my-shots")

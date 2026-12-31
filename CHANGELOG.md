@@ -5,6 +5,7 @@ All notable changes to ShareX-Lite are documented in this file.
 ## Unreleased
 
 ### Added
+- Change the file name pattern for new captures in Settings.
 - Select and annotate a region on a frozen desktop preview, or select a scrollable area and stitch it into one image.
 - Record a selected region as MP4 or GIF with session-owned staging, non-clobbering output naming, pipe-safe encoder logging, and bounded graceful stop.
 - Upload captures to Amazon S3 using system `curl` (OS TLS) with sanitized child environments and redacted error messages, persisting remote URLs to history and optional clipboard copy.

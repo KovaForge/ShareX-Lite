@@ -343,3 +343,92 @@ test "cover setup preserves native pixels and maps mixed density displays" {
     let .Some(at) = cover_point(s,1,0.5,0.5) else { fail std.NotFound {} }
     assert at.x == 1 && at.y == 1
 }
+
+// A 100% display beside a 125% one, as on a docked laptop. Both are large enough that the toolbar
+// stays clear of the selections below, and neighbouring pixels of the 100% one all differ.
+priv fn mixed() -> Overlay fails { std.NotFound } {
+    let low: Vec<u8> = Vec.with_capacity(400*300*4)
+    for y in 0..300 {
+        for x in 0..400 { low.push_bytes([(x%251).to_u8(),(y%251).to_u8(),100u8,255u8]) }
+    }
+    let left = ui.DisplayShot { name: "Main", origin_x: 0, origin_y: 0, width_pt: 400.0, height_pt: 300.0,
+        scale: 1.0, pixel_w: 400, pixel_h: 300, rgba: move low }
+    let right = ui.DisplayShot { name: "Laptop", origin_x: 400, origin_y: 0, width_pt: 320.0, height_pt: 240.0,
+        scale: 1.25, pixel_w: 400, pixel_h: 300, rgba: Vec.filled(400*300*4,7) }
+    let .Some(s) = create_from_displays([move left,move right]) else { fail std.NotFound {} }
+    move s
+}
+
+// Where the pointer at a display pixel of the 100% display lands on the 125% canvas.
+priv fn on_canvas(n: i64) -> i64 { n*5/4 }
+
+priv fn accept(mut s: Overlay) -> annotations.ImageBuffer fails { std.NotFound } {
+    let .Confirmed { image, .. } = dispatch(mut s,.Action(.Confirm(.Accept))) else { fail std.NotFound {} }
+    move image
+}
+
+priv fn assert_screen(image: annotations.ImageBuffer, left: u64, top: u64, x: u64, y: u64) {
+    let at = (y*image.width+x)*4
+    assert image.pixels[at] == (left+x).to_u8() && image.pixels[at+1] == (top+y).to_u8()
+    assert image.pixels[at+2] == 100 && image.pixels[at+3] == 255
+}
+
+test "a region on a lower density display is saved at its own pixel size" {
+    // Every start position, so each rounding phase of the 5:4 canvas is covered.
+    for start in [20i64, 21, 22, 23] {
+        let s = mixed()?
+        rectangle(mut s,on_canvas(start),on_canvas(start),on_canvas(start+50)-on_canvas(start),
+            on_canvas(start+40)-on_canvas(start))
+        let image = accept(mut s)?
+        assert image.width == 50 && image.height == 40
+        for y in 0..image.height {
+            for x in 0..image.width { assert_screen(image,start.to_u64(),start.to_u64(),x,y) }
+        }
+    }
+}
+
+test "1 px marks survive the return to a display's own pixel size" {
+    // Each canvas column in turn, including the ones plain downsampling would skip.
+    for offset in 0i64..8 {
+        let s = mixed()?
+        rectangle(mut s,25,25,50,50)
+        let _ = dispatch(mut s,.Action(.Tool(.Line)))
+        let _ = dispatch(mut s,.Action(.Stroke))
+        let _ = dispatch(mut s,.Action(.Stroke))
+        assert s.stroke == 1
+        rectangle(mut s,30+offset,30,0,30)
+        let image = accept(mut s)?
+        assert image.width == 40 && image.height == 40
+        // Every row of the line keeps a marked pixel next to its column, and nothing else changes.
+        let rows: u64 = 0
+        for y in 0..image.height {
+            let marks: u64 = 0
+            for x in 0..image.width {
+                let at = (y*image.width+x)*4
+                if image.pixels[at] == 252 && image.pixels[at+1] == 82 { marks += 1 }
+                else { assert_screen(image,20,20,x,y) }
+            }
+            assert marks <= 1
+            rows += marks
+        }
+        assert rows >= 24
+    }
+}
+
+test "a mark on a partial edge pixel is kept in the edge output pixel" {
+    let s = mixed()?
+    // Canvas column 26 starts inside display pixel 20, so the output begins at pixel 21.
+    rectangle(mut s,26,26,50,50)
+    let _ = dispatch(mut s,.Action(.Tool(.Line)))
+    rectangle(mut s,26,30,0,20)
+    let image = accept(mut s)?
+    assert image.width == 40 && image.height == 40
+    assert image.pixels[(5*image.width)*4] == 252
+}
+
+test "a region on the densest display keeps canvas pixels" {
+    let dense = mixed()?
+    rectangle(mut dense,550,25,50,50)
+    let image = accept(mut dense)?
+    assert image.width == 50 && image.height == 50 && image.pixels[0] == 7
+}

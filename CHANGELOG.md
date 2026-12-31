@@ -24,6 +24,7 @@ All notable changes to ShareX-Lite are documented in this file.
 ### Fixed
 - Press Backspace to erase typed characters with the Text tool.
 - Type with the Text tool on any display on Windows. With two or more displays, the text was often lost.
+- Save and copy a region from a lower-scaled display at its real size. Beside a more highly scaled display, captures came out enlarged.
 - Record the area you selected on Windows when a display is scaled above 100%, and on displays left of or above the main one.
 - Restricted the Details inspector and all capture actions strictly to visible filtered items so hidden items can no longer be copied, opened, uploaded, or removed.
 - Styled Settings toggle switches in ShareX-Lite's dark and light blue palettes with flush label alignment and high-contrast knobs.

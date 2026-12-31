@@ -54,6 +54,8 @@ pub struct Overlay {
     priv typed: Vec<Typed> = []
     priv color: u32 = 0xfc5252
     priv chrome_scale: f64 = 1.0
+    // Each display's own pixel size, in monitor order. Empty when the canvas is native.
+    priv native: Vec<region_select.Point> = []
     priv stroke: u8 = 2
     priv step: u32 = 1
     priv closed: bool = false
@@ -278,6 +280,99 @@ pub fn Overlay.composite(s: Overlay) -> Option<annotations.ImageBuffer> {
     .Some(move base)
 }
 
+// Where a selection on one lower-density display lands on that display's own pixel grid. The canvas
+// enlarged such a display, so `target` is in its pixels and `monitor` and `size` map between the two.
+priv struct Native {
+    monitor: region_select.Bounds
+    size: region_select.Point
+    target: region_select.Bounds
+}
+
+priv fn div_up(a: i64, b: i64) -> i64 { (a+b-1)/b }
+
+// .None keeps the canvas pixels: the display is at canvas density, or the selection spans displays.
+priv fn native_target(s: Overlay, area: region_select.Bounds) -> Option<Native> {
+    for i in 0..s.native.len() {
+        let m = s.monitors[i]
+        if area.left < m.left || area.top < m.top || area.right > m.right || area.bottom > m.bottom { continue }
+        let size = s.native[i]
+        if size.x > m.width() || size.y > m.height() || (size.x == m.width() && size.y == m.height()) {
+            return .None
+        }
+        // Rounding up recovers the display pixel the pointer was on when the selection was made.
+        let left = std.num.min(div_up((area.left-m.left)*size.x,m.width()),size.x-1)
+        let top = std.num.min(div_up((area.top-m.top)*size.y,m.height()),size.y-1)
+        let right = std.num.max(div_up((area.right-m.left)*size.x,m.width()),left+1)
+        let bottom = std.num.max(div_up((area.bottom-m.top)*size.y,m.height()),top+1)
+        return .Some(Native { monitor: m, size, target: bounds(left,top,right-left,bottom-top) })
+    }
+    .None
+}
+
+priv fn output_size(s: Overlay, area: region_select.Bounds) -> region_select.Point {
+    if native_target(s,area) is .Some(n) { return point(n.target.width(),n.target.height()) }
+    point(area.width(),area.height())
+}
+
+// Returns the confirmed crop at the display's own size. Background pixels are the screen's own.
+// Each marked canvas pixel is carried into the output pixel it covers, the strongest change winning,
+// so a 1 px line is never dropped the way plain downsampling would drop it.
+priv fn native_image(s: Overlay, area: region_select.Bounds, move marked: annotations.ImageBuffer) -> annotations.ImageBuffer {
+    let .Some(n) = native_target(s,area) else { return move marked }
+    let m = n.monitor
+    let d = s.selection.desktop()
+    let t = n.target
+    let w = t.width().to_u64()
+    let h = t.height().to_u64()
+    let pixels: Vec<u8> = Vec.filled(w*h*4,0)
+    let mw = m.width()
+    let mh = m.height()
+    let frozen_row = s.frozen.width
+    for y in 0..h {
+        // The first canvas row and column that were copied from this display pixel.
+        let cy = (m.top-d.top+div_up((t.top+y.to_i64())*mh,n.size.y)).to_u64()
+        for x in 0..w {
+            let cx = (m.left-d.left+div_up((t.left+x.to_i64())*mw,n.size.x)).to_u64()
+            let from = (cy*frozen_row+cx)*4
+            let to = (y*w+x)*4
+            for k in 0..4 { pixels[to+k] = s.frozen.pixels[from+k] }
+        }
+    }
+    if s.history.is_empty() { return annotations.ImageBuffer { width: w, height: h, pixels: move pixels } }
+    let strength: Vec<u16> = Vec.filled(w*h,0)
+    for y in 0..marked.height {
+        let cy = area.top+y.to_i64()
+        // A partial pixel at the selection edge folds into the edge output pixel.
+        let ty = (std.num.clamp((cy-m.top)*n.size.y/mh,t.top,t.bottom-1)-t.top).to_u64()
+        // The last output row can start past the selection; the last selected row then marks it too.
+        let ty_end = if y+1 == marked.height { h } else { ty+1 }
+        for x in 0..marked.width {
+            let cx = area.left+x.to_i64()
+            let at = (y*marked.width+x)*4
+            let base = ((cy-d.top).to_u64()*frozen_row+(cx-d.left).to_u64())*4
+            let change: u16 = 0
+            for k in 0..4 {
+                let a = marked.pixels[at+k]
+                let b = s.frozen.pixels[base+k]
+                change += (if a > b { a-b } else { b-a }).to_u16()
+            }
+            if change == 0 { continue }
+            let tx = (std.num.clamp((cx-m.left)*n.size.x/mw,t.left,t.right-1)-t.left).to_u64()
+            let tx_end = if x+1 == marked.width { w } else { tx+1 }
+            for oy in ty..ty_end {
+                for ox in tx..tx_end {
+                    let out = oy*w+ox
+                    if change > strength[out] {
+                        strength[out] = change
+                        for k in 0..4 { pixels[out*4+k] = marked.pixels[at+k] }
+                    }
+                }
+            }
+        }
+    }
+    annotations.ImageBuffer { width: w, height: h, pixels: move pixels }
+}
+
 @derive(Copy)
 pub struct Toolbar {
     pub bounds: region_select.Bounds
@@ -370,7 +465,8 @@ priv fn activate(mut s: Overlay, cmd: Command) -> Outcome {
         },
         .Confirm(output) => {
             let .Some(area) = s.area() else { return .Active }
-            let .Some(image) = s.composite() else { return .Active }
+            let .Some(composite) = s.composite() else { return .Active }
+            let image = native_image(s,area,move composite)
             s.selection.key(.Enter,region_select.Modifiers {})
             s.closed = true
             return .Confirmed { area: area, image: move image, output: output }
@@ -584,7 +680,8 @@ priv fn shade<Msg>(s: Overlay, space: CoverSpace, mut v: ui.View<Msg>) {
         y = fit(b.bottom-h-margin,h,m.top,m.bottom)
     }
     fill(mut v,rect(bounds(x,y,w,h),space),0x101c2b,0.96)
-    caption(mut v,rect(bounds(x+margin,y+chrome(s,4),w-margin,chrome(s,15)),space),"${b.width()}x${b.height()}",0xffffff)
+    let size = output_size(s,b)
+    caption(mut v,rect(bounds(x+margin,y+chrome(s,4),w-margin,chrome(s,15)),space),"${size.x}x${size.y}",0xffffff)
     if s.text_at is .Some(p) && p.x < b.width() {
         fill(mut v,rect(bounds(b.left+p.x,b.top+p.y,1,std.num.min(7*s.stroke.to_i64(),b.height()-p.y)),space),s.color,1.0)
     }

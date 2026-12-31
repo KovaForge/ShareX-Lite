@@ -19,7 +19,8 @@ priv struct CoverPreview {
 
 /// Makes a pixel-space canvas from frozen displays in cover-index order.
 /// Mixed-density monitors use the highest scale so a high-DPI crop retains
-/// its detail. Lower-density screens are sampled once during setup.
+/// its detail. Lower-density screens are sampled once during setup, and a
+/// selection inside one of them is brought back to its own pixels on confirm.
 pub fn create_from_displays(shots: [ui.DisplayShot]) -> Option<Overlay> {
     let scale = 1.0
     for shot in shots {
@@ -65,6 +66,7 @@ pub fn create_from_displays(shots: [ui.DisplayShot]) -> Option<Overlay> {
     }
     let .Some(ov) = create(monitors,annotations.ImageBuffer { width: w, height: h, pixels: move pixels }) else { return .None }
     ov.chrome_scale = scale
+    for shot in shots { ov.native.push(point(shot.pixel_w.to_i64(),shot.pixel_h.to_i64())) }
     .Some(move ov)
 }
 

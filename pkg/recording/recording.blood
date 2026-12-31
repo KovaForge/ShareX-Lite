@@ -70,7 +70,7 @@ pub struct Plan {
 }
 
 pub fn even_region(r: Region) -> Result<Region, PlanError> {
-    if r.x < 0 || r.y < 0 || r.width < 2 || r.height < 2 ||
+    if r.width < 2 || r.height < 2 || r.x < -2147483648 || r.y < -2147483648 ||
         r.x > 2147483647 - r.width || r.y > 2147483647 - r.height {
         return .Err(.InvalidRegion)
     }
@@ -109,6 +109,11 @@ priv fn validate(c: Config) -> Result<Region, PlanError> {
     }
     if c.encoder is .VideoToolbox && !(c.target is .MacOS) { return .Err(.Unsupported) }
     if c.encoder is .Nvenc && c.target is .MacOS { return .Err(.Unsupported) }
+    // Displays left of or above the primary one have negative desktop positions. Only these two
+    // sources take desktop coordinates; the others count from the corner of a screen.
+    if (c.area.x < 0 || c.area.y < 0) && !(c.target is .Windows || c.target is .Wayland) {
+        return .Err(.InvalidRegion)
+    }
     even_region(c.area)
 }
 

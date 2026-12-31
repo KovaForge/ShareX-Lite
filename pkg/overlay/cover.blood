@@ -147,6 +147,7 @@ priv fn cover_input(index: u32, e: ui.InputEvent) -> ui.Reply<CoverMsg> {
         .Cancel => .Send(.PointerCancelled),
         .Text { text } => .Send(.Input(.TextInput(text.clone()))),
         .Key { key: .Space, .. } => .Send(.Input(.TextInput(" "))),
+        .Key { key: .Backspace, .. } => .Send(.Input(.Backspace)),
         _ => .Pass,
     }
 }

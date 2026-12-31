@@ -42,6 +42,7 @@ priv fn sample_config() -> ShellConfig {
     ShellConfig {
         version: "0.1.0",
         save_folder: "/tmp/captures",
+        filename_pattern: "ShareX_%y-%mo-%d",
         copy_to_clipboard: true,
         s3_enabled: false,
         s3_bucket: "",
@@ -202,6 +203,7 @@ test "settings draft validates hotkeys, rejects conflicts, and emits canonical s
     assert update_state(mut s, .SaveSettings) is .None
     assert s.settings_error.contains("same hotkey")
 
+    let _ = update_state(mut s, .SetFilenamePattern { value: " Shot_%h-%mi " })
     // Valid non-canonical hotkeys commit canonicalized strings.
     let _ = update_state(mut s, .SetRegionHotkey { value: "alt+shift+1" })
     let _ = update_state(mut s, .SetScrollingHotkey { value: "control+alt+2" })
@@ -209,6 +211,7 @@ test "settings draft validates hotkeys, rejects conflicts, and emits canonical s
     let saved = update_state(mut s, .SaveSettings)
     assert saved is .SaveSettings {
         save_folder: "/tmp/out",
+        filename_pattern: "Shot_%h-%mi",
         copy_to_clipboard: false,
         s3_enabled: true,
         s3_bucket: "demo-bucket",
@@ -223,6 +226,7 @@ test "settings draft validates hotkeys, rejects conflicts, and emits canonical s
     }
     assert s.settings_error == ""
     assert !is_settings_dirty(s)
+    assert s.config.filename_pattern == "Shot_%h-%mi"
     assert s.config.region_hotkey == "Alt+Shift+1"
     assert s.config.scrolling_hotkey == "Ctrl+Alt+2"
     assert s.config.record_hotkey == "Shift+PrintScreen"

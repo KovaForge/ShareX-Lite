@@ -23,6 +23,7 @@ pub enum Event {
     DoubleClick { at: region_select.Point }
     Key { key: region_select.Key, modifiers: region_select.Modifiers }
     TextInput { value: str }
+    Backspace
     Action { command: Command }
 }
 
@@ -35,6 +36,10 @@ pub enum Outcome {
 @derive(Copy)
 priv struct Group { count: u64, step: bool }
 
+// One run of typed text: how far it moved the caret and whether it left marks (a space does not).
+@derive(Copy)
+priv struct Typed { advance: i64, marks: bool }
+
 pub struct Overlay {
     priv monitors: Vec<region_select.Bounds>
     priv selection: region_select.Selection
@@ -46,6 +51,7 @@ pub struct Overlay {
     priv anchor: Option<region_select.Point> = .None
     priv pending: Vec<annotations.Annotation> = []
     priv text_at: Option<region_select.Point> = .None
+    priv typed: Vec<Typed> = []
     priv color: u32 = 0xfc5252
     priv chrome_scale: f64 = 1.0
     priv stroke: u8 = 2
@@ -198,6 +204,7 @@ priv fn type_text(mut s: Overlay, value: str) {
     let .Some(p) = s.text_at else { return }
     let .Some(b) = s.area() else { return }
     let scale = s.stroke.to_i64()
+    let start = p.x
     for c in value.chars() {
         if p.x >= b.width() || p.y >= b.height() { break }
         let bits = glyph(if c < 128 { c.to_u8() } else { '?' })
@@ -216,7 +223,19 @@ priv fn type_text(mut s: Overlay, value: str) {
         p.x += scale*6
     }
     s.text_at = .Some(p)
+    if p.x > start { s.typed.push(Typed { advance: p.x-start, marks: !s.pending.is_empty() }) }
     commit_pending(mut s)
+}
+
+priv fn erase_text(mut s: Overlay) {
+    let .Some(p) = s.text_at else { return }
+    let last = s.typed.pop() ?? return
+    p.x -= last.advance
+    s.text_at = .Some(p)
+    if last.marks {
+        history(mut s,false)
+        s.future.clear()
+    }
 }
 
 priv fn mark_preview_dirty(mut s: Overlay) {
@@ -328,6 +347,7 @@ priv fn activate(mut s: Overlay, cmd: Command) -> Outcome {
     if cmd is .Confirm { output: _ } { commit_pending(mut s) }
     s.anchor = .None
     s.text_at = .None
+    s.typed.clear()
     if !s.pending.is_empty() {
         s.pending.clear()
         mark_preview_dirty(mut s)
@@ -383,6 +403,7 @@ priv fn down(mut s: Overlay, p: region_select.Point) -> Outcome {
     let at = local(b,p)
     if s.mode is .Text {
         s.text_at = .Some(at)
+        s.typed.clear()
     } else {
         s.anchor = .Some(at)
         let a = shape(s,at,at)
@@ -451,6 +472,7 @@ priv fn apply_event(mut s: Overlay, event: Event) -> Outcome {
             }
         },
         .TextInput(value) => { type_text(mut s,value) },
+        .Backspace => { erase_text(mut s) },
         .Key { key, modifiers } => {
             if key is .Escape { return activate(mut s,.Cancel) }
             if key is .Enter { return activate(mut s,.Confirm(.Accept)) }

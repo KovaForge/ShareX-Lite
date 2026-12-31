@@ -115,6 +115,31 @@ test "text input and Enter confirm" {
     assert image.pixels[(10*160+10)*4] == 252
 }
 
+test "Backspace erases typed text and spaces but no earlier marks" {
+    let s = ready()?
+    let _ = click(mut s,1)?
+    rectangle(mut s,-270,80,20,20)
+    let _ = click(mut s,7)?
+    rectangle(mut s,-270,40,0,0)
+    let .Some(start) = s.text_at else { fail std.NotFound {} }
+    let _ = dispatch(mut s,.TextInput("H"))
+    let _ = dispatch(mut s,.TextInput(" "))
+    let _ = dispatch(mut s,.TextInput("i"))
+    assert s.count() == 3
+    let _ = dispatch(mut s,.Backspace)
+    assert s.count() == 2
+    let _ = dispatch(mut s,.Backspace)
+    assert s.count() == 2
+    let _ = dispatch(mut s,.Backspace)
+    assert s.count() == 1
+    let .Some(end) = s.text_at else { fail std.NotFound {} }
+    assert end.x == start.x && end.y == start.y
+    let _ = dispatch(mut s,.Backspace)
+    assert s.count() == 1
+    let _ = dispatch(mut s,.Action(.Redo))
+    assert s.count() == 1
+}
+
 test "escape and toolbar cancel are terminal" {
     let s = screen()?
     assert dispatch(mut s,.Key { key: .Enter, modifiers: region_select.Modifiers {} }) is .Active
@@ -278,6 +303,13 @@ test "cover view routes pointer gestures and keyboard shortcuts on a negative mo
     w.input_with(mut s,.Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } },draw_test_cover,on_test_cover)
     assert s.ov.count() == 0
     w.input_with(mut s,.Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true, shift: true } },draw_test_cover,on_test_cover)
+    assert s.ov.count() == 1
+    let _ = dispatch(mut s.ov,.Action(.Tool(.Text)))
+    w.input_with(mut s,.Down { x: 70.0, y: 60.0 },draw_test_cover,on_test_cover)
+    w.input_with(mut s,.Up { x: 70.0, y: 60.0 },draw_test_cover,on_test_cover)
+    w.input_with(mut s,.Commit { text: "a" },draw_test_cover,on_test_cover)
+    assert s.ov.count() == 2
+    w.input_with(mut s,.Key { key: .Backspace, mods: ui.Mods {} },draw_test_cover,on_test_cover)
     assert s.ov.count() == 1
     w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw_test_cover,on_test_cover)
     assert s.outcome is .Confirmed { output: .Accept, .. }

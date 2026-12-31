@@ -755,6 +755,7 @@ pub fn build_shell_config(
     ui_shell.ShellConfig {
         version: VERSION,
         save_folder: config.save_folder.clone(),
+        filename_pattern: config.filename_pattern.clone(),
         copy_to_clipboard: config.copy_image_to_clipboard,
         s3_enabled: config.s3.enabled,
         s3_bucket: config.s3.bucket.clone(),
@@ -772,6 +773,7 @@ pub fn build_shell_config(
 
 priv fn sync_shell_config_from_settings(mut app: AppState) {
     app.shell.config.save_folder = app.settings.save_folder.clone()
+    app.shell.config.filename_pattern = app.settings.filename_pattern.clone()
     app.shell.config.copy_to_clipboard = app.settings.copy_image_to_clipboard
     app.shell.config.s3_enabled = app.settings.s3.enabled
     app.shell.config.s3_bucket = app.settings.s3.bucket.clone()
@@ -832,6 +834,7 @@ pub fn handle_ui_action(
         }
         .SaveSettings {
             save_folder,
+            filename_pattern,
             copy_to_clipboard,
             s3_enabled,
             s3_bucket,
@@ -846,6 +849,7 @@ pub fn handle_ui_action(
         } => {
             let attempted_draft = ui_shell.SettingsDraft {
                 save_folder: save_folder.trim(),
+                filename_pattern: filename_pattern.trim(),
                 copy_to_clipboard,
                 s3_enabled,
                 s3_bucket: s3_bucket.trim(),
@@ -874,6 +878,7 @@ pub fn handle_ui_action(
             }
             let next = app.settings.clone()
             next.save_folder = attempted_draft.save_folder.clone()
+            next.filename_pattern = attempted_draft.filename_pattern.clone()
             next.copy_image_to_clipboard = attempted_draft.copy_to_clipboard
             next.s3.enabled = attempted_draft.s3_enabled
             next.s3.bucket = attempted_draft.s3_bucket.clone()

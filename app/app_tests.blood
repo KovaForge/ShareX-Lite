@@ -521,6 +521,7 @@ test "handle_ui_action persists settings, deletes history row, and requests live
             mut app,
             .SaveSettings {
                 save_folder: out_dir.clone(),
+                filename_pattern: "Shot_%h-%mi",
                 copy_to_clipboard: false,
                 s3_enabled: true,
                 s3_bucket: "my-shots",
@@ -541,6 +542,7 @@ test "handle_ui_action persists settings, deletes history row, and requests live
                 return
             }
         }
+        assert(persisted.filename_pattern == "Shot_%h-%mi")
         assert(!persisted.copy_image_to_clipboard)
         assert(persisted.s3.enabled)
         assert(persisted.s3.bucket == "my-shots")
@@ -607,10 +609,38 @@ test "desktop selection maps mixed-density capture coordinates to one monitor" {
         },
     ]
     let left = screen_area(shots, region_select.Bounds { left: -180, top: 20, right: -60, bottom: 180 })
-    assert left == .Some(ScreenArea { x: -90, y: 10, w: 60, h: 80, pixel_x: 10, pixel_y: 10, pixel_w: 60, pixel_h: 80, index: 0 })
+    assert left == .Some(ScreenArea { x: -90, y: 10, w: 60, h: 80, pixel_x: 10, pixel_y: 10, pixel_w: 60, pixel_h: 80, desk_x: -90, desk_y: 10, index: 0 })
     let right = screen_area(shots, region_select.Bounds { left: 10, top: 20, right: 150, bottom: 180 })
-    assert right == .Some(ScreenArea { x: 5, y: 10, w: 70, h: 80, pixel_x: 10, pixel_y: 20, pixel_w: 140, pixel_h: 160, index: 1 })
+    assert right == .Some(ScreenArea { x: 5, y: 10, w: 70, h: 80, pixel_x: 10, pixel_y: 20, pixel_w: 140, pixel_h: 160, desk_x: 10, desk_y: 20, index: 1 })
     assert screen_area(shots, region_select.Bounds { left: -2, top: 0, right: 2, bottom: 10 }).is_none()
+}
+
+test "Windows recording reads physical desktop pixels on scaled displays" {
+    // The primary display is at 100%. The second one, left of and below it, is at 125%.
+    let shots: Vec<ui.DisplayShot> = [
+        ui.DisplayShot {
+            name: "DISPLAY2", origin_x: 0, origin_y: 0, width_pt: 1920.0, height_pt: 1080.0,
+            scale: 1.0, pixel_w: 1920, pixel_h: 1080, rgba: []
+        },
+        ui.DisplayShot {
+            name: "DISPLAY1", origin_x: -380, origin_y: 1080, width_pt: 1843.2, height_pt: 1228.8,
+            scale: 1.25, pixel_w: 2304, pixel_h: 1536, rgba: []
+        },
+    ]
+    let .Some(area) = screen_area(shots, region_select.Bounds { left: 525, top: 1850, right: 1025, bottom: 2100 }) else { fail std.NotFound {} }
+    assert area.index == 1 && area.pixel_x == 1000 && area.pixel_y == 500
+    let win = recording_config(area, .Mp4, "capture.mp4", .Windows, "", 0)
+    assert win.area.x == 620 && win.area.y == 1580 && win.area.width == 500 && win.area.height == 250
+
+    // One display at 150%: points and pixels differ by the scale.
+    let single: Vec<ui.DisplayShot> = [ui.DisplayShot {
+        name: "DISPLAY1", origin_x: 0, origin_y: 0, width_pt: 1920.0, height_pt: 1080.0,
+        scale: 1.5, pixel_w: 2880, pixel_h: 1620, rgba: []
+    }]
+    let .Some(one) = screen_area(single, region_select.Bounds { left: 300, top: 150, right: 900, bottom: 750 }) else { fail std.NotFound {} }
+    assert one.x == 200 && one.desk_x == 300 && one.desk_y == 150
+
+    assert physical_origin(1707, 1.5) == 2560 && physical_origin(-1707, 1.5) == -2560
 }
 
 test "desktop recording plan uses platform geometry and the AVFoundation input number" {

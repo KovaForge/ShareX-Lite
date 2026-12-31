@@ -33,6 +33,7 @@ pub enum PanelTab {
 pub struct ShellConfig {
     pub version: str
     pub save_folder: str
+    pub filename_pattern: str = ""
     pub copy_to_clipboard: bool
     pub s3_enabled: bool
     pub s3_bucket: str
@@ -51,6 +52,7 @@ pub struct ShellConfig {
 @derive(std.Eq, std.Show)
 pub struct SettingsDraft {
     pub save_folder: str
+    pub filename_pattern: str
     pub copy_to_clipboard: bool
     pub s3_enabled: bool
     pub s3_bucket: str
@@ -90,6 +92,7 @@ pub enum Msg {
     DeleteSelected
     OpenSaveFolder
     SetSaveFolder { value: str }
+    SetFilenamePattern { value: str }
     ToggleCopyToClipboard
     ToggleS3Enabled
     SetS3Bucket { value: str }
@@ -126,6 +129,7 @@ pub enum Action {
     ItemSelected { id: i64 }
     SaveSettings {
         save_folder: str
+        filename_pattern: str
         copy_to_clipboard: bool
         s3_enabled: bool
         s3_bucket: str
@@ -161,6 +165,7 @@ pub struct ShellState {
 pub fn draft_from_config(config: ShellConfig) -> SettingsDraft {
     SettingsDraft {
         save_folder: config.save_folder.clone(),
+        filename_pattern: config.filename_pattern.clone(),
         copy_to_clipboard: config.copy_to_clipboard,
         s3_enabled: config.s3_enabled,
         s3_bucket: config.s3_bucket.clone(),
@@ -540,6 +545,7 @@ priv fn apply_save_settings(mut s: ShellState) -> Action {
     }
 
     let save_folder = s.draft.save_folder.trim()
+    let filename_pattern = s.draft.filename_pattern.trim()
     let copy_to_clipboard = s.draft.copy_to_clipboard
     let s3_enabled = s.draft.s3_enabled
     let s3_bucket = s.draft.s3_bucket.trim()
@@ -550,6 +556,7 @@ priv fn apply_save_settings(mut s: ShellState) -> Action {
     let s3_path_style = s.draft.s3_path_style
 
     s.config.save_folder = save_folder.clone()
+    s.config.filename_pattern = filename_pattern.clone()
     s.config.copy_to_clipboard = copy_to_clipboard
     s.config.s3_enabled = s3_enabled
     s.config.s3_bucket = s3_bucket.clone()
@@ -568,6 +575,7 @@ priv fn apply_save_settings(mut s: ShellState) -> Action {
 
     .SaveSettings {
         save_folder,
+        filename_pattern,
         copy_to_clipboard,
         s3_enabled,
         s3_bucket,
@@ -692,6 +700,11 @@ pub fn update_state(mut s: ShellState, move msg: Msg) -> Action {
         }
         .SetSaveFolder { value } => {
             s.draft.save_folder = move value
+            s.settings_error = ""
+            .None
+        }
+        .SetFilenamePattern { value } => {
+            s.draft.filename_pattern = move value
             s.settings_error = ""
             .None
         }
@@ -1444,6 +1457,9 @@ priv fn draw_settings_panel(s: ShellState, colors: Palette, mut v: ui.View<Msg>)
                 v.row("folder_row", ui.Box { h: .Hug, gap: 10.0, align: .End }) { mut v =>
                     draw_labeled_field(colors, mut v, "save_folder", "Save Folder", s.draft.save_folder) { move value =>
                         .SetSaveFolder { value: move value }
+                    }
+                    draw_labeled_field(colors, mut v, "filename_pattern", "File Name Pattern", s.draft.filename_pattern) { move value =>
+                        .SetFilenamePattern { value: move value }
                     }
                     draw_action_button(colors, mut v, "open_folder", "Open Folder", colors.surface_bg, colors.border, colors.text, .OpenSaveFolder)
                 }

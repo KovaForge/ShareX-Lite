@@ -17,7 +17,7 @@ Target platforms: Linux (Wayland/X11), Windows, and macOS.
 
 ## Current Status
 
-ShareX-Lite is in **Stage 2 integration** (core annotation, region selection, overlay, hotkey, capture RGBA, and interactive UI shell packages are implemented and unit-tested alongside `app/` wiring; several pure Stage 3 packages have also landed). Live on-screen Linux UI QA, fullscreen desktop overlay event-loop wiring, and Windows/macOS builds remain pending. See [docs/STATUS.md](docs/STATUS.md) for the full breakdown of verified versus pending items.
+ShareX-Lite implements the Lite scope in Blood: region capture with in-region annotations, scrolling capture, GIF/MP4 recording, save/clipboard/history, and Amazon S3 upload in a unified main window. Linux UI and the full test suite are verified, and Windows builds and tests pass. Interactive Windows desktop GUI verification and macOS support remain pending/blocked. See [docs/STATUS.md](docs/STATUS.md) for the full breakdown of verified versus pending items.
 
 ## Quickstart
 

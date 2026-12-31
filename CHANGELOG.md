@@ -5,6 +5,7 @@ All notable changes to ShareX-Lite are documented in this file.
 ## Unreleased
 
 ### Added
+- Change the file name pattern for new captures in Settings.
 - Select and annotate a region on a frozen desktop preview, or select a scrollable area and stitch it into one image.
 - Record a selected region as MP4 or GIF with session-owned staging, non-clobbering output naming, pipe-safe encoder logging, and bounded graceful stop.
 - Upload captures to Amazon S3 using system `curl` (OS TLS) with sanitized child environments and redacted error messages, persisting remote URLs to history and optional clipboard copy.
@@ -21,6 +22,8 @@ All notable changes to ShareX-Lite are documented in this file.
 - Pin the Blood packages to the ShareX fork to support native desktop capture and controls.
 
 ### Fixed
+- Press Backspace to erase typed characters with the Text tool.
+- Record the area you selected on Windows when a display is scaled above 100%, and on displays left of or above the main one.
 - Restricted the Details inspector and all capture actions strictly to visible filtered items so hidden items can no longer be copied, opened, uploaded, or removed.
 - Styled Settings toggle switches in ShareX-Lite's dark and light blue palettes with flush label alignment and high-contrast knobs.
 - Balanced the Recording action card beside Region Capture and Scrolling Capture so Settings fits cleanly at `1280x800` without clipping Hotkeys, with scroll cues on compact viewports.

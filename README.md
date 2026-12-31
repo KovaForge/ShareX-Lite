@@ -17,7 +17,7 @@ Target platforms: Linux (Wayland/X11), Windows, and macOS.
 
 ## Current Status
 
-ShareX-Lite implements the Lite scope in Blood: region capture with in-region annotations, scrolling capture, GIF/MP4 recording, save/clipboard/history, and Amazon S3 upload in a unified main window. Linux UI and the full test suite are verified, and Windows builds and tests pass. Interactive Windows desktop GUI verification and macOS support remain pending/blocked. See [docs/STATUS.md](docs/STATUS.md) for the full breakdown of verified versus pending items.
+ShareX-Lite implements the Lite scope in Blood: region capture with in-region annotations, scrolling capture, GIF/MP4 recording, save/clipboard/history, and Amazon S3 upload in a unified main window. The Linux and Windows desktop apps and their test suites are verified. macOS support is blocked. See [docs/STATUS.md](docs/STATUS.md) for the full breakdown of verified versus pending items.
 
 ## Quickstart
 

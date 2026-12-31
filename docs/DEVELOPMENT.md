@@ -19,6 +19,7 @@ rm -rf "$tmp"
 ```
 
 - **Optional Linux runtime tools:** `grim` (Wayland capture), `wl-copy` (Wayland clipboard), `xclip` / `import` (X11), `ffmpeg` / `wf-recorder` (recording).
+- **Windows runtime tool:** `ffmpeg` on `PATH` (recording).
 
 ## Everyday Commands
 

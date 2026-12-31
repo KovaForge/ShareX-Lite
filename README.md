@@ -39,7 +39,7 @@ mkdir -p build && blood build sharex_lite.main -o build/sharex-lite
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Single-app Blood workspace layout and package boundaries
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): Toolchain setup, build/test commands, and contribution rules
 - [docs/PLATFORMS.md](docs/PLATFORMS.md): Linux, Windows, and macOS backend matrix
-- [docs/STATUS.md](docs/STATUS.md): Honest Stage 1, 2, and 3 progress tracker
+- [docs/STATUS.md](docs/STATUS.md): Honest Stage 1 to 4 progress tracker
 - [docs/DESIGN.md](docs/DESIGN.md): Rewrite plan and staged milestones
 
 ## License

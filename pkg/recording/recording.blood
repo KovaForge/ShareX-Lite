@@ -59,6 +59,8 @@ pub struct Config {
 pub struct Command {
     pub program: str = "ffmpeg"
     pub args: Vec<str>
+    // Text the program logs once it is really capturing. Empty when it gives no such sign.
+    pub ready: str = ""
 }
 
 pub struct Plan {
@@ -243,7 +245,8 @@ pub fn plan(c: Config) -> Result<Plan, PlanError> {
             pair(mut args, "-c:v", "ffv1")
             args.push(raw.clone())
         } else { mp4(mut args, c, filter) }
-        Command { args: move args }
+        // FFmpeg describes its output only after the first captured frame reaches the encoder.
+        Command { args: move args, ready: "Output #0" }
     }
     if c.format is .Gif {
         files.push(raw.clone())
@@ -467,7 +470,9 @@ pub fn start(p: Plan) -> Result<ActiveSession, RecError> needs { std.sys.Fs, std
         staged_steps.push(Command { program: step.program.clone(), args: move args })
     }
     let staged_plan = Plan {
-        capture: Command { program: p.capture.program.clone(), args: move staged_capture_args },
+        capture: Command {
+            program: p.capture.program.clone(), args: move staged_capture_args, ready: p.capture.ready.clone()
+        },
         after_stop: move staged_steps,
         temporary: staged_temps,
         output_path: staged_output.clone(),
@@ -512,6 +517,18 @@ pub fn ActiveSession.is_running(mut s: ActiveSession) -> bool {
         .Ok(.None) => true,
         .Err(_) => false,
     }
+}
+
+/// True once the capture program has logged that frames are arriving, or at once for a program
+/// that gives no such sign.
+pub fn ActiveSession.is_capturing(s: ActiveSession) -> bool needs { std.sys.Fs } {
+    if s.plan.capture.ready.is_empty() { return true }
+    let bytes = std.sys.Fs.read_regular_bounded(s.stderr_log, 1048576) catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    let text: Vec<u8> = Vec.with_capacity(bytes.view_of().len())
+    text.push_bytes(bytes.view_of())
+    std.sys.decode_utf8_lossy(text).contains(s.plan.capture.ready)
 }
 
 priv fn stop_wf_recorder(mut child: std.sys.IoChild) -> Result<(), RecError> needs { std.sys.Process } {

@@ -294,7 +294,7 @@ priv fn elapsed_text(seconds: u64) -> str {
     if tail < 10 { "$minutes:0$tail" } else { "$minutes:$tail" }
 }
 
-priv fn update_recording_clock(mut app: AppState) -> bool
+pub fn update_recording_clock(mut app: AppState) -> bool
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let old = move app.recording
     let .Some(active) = move old else {
@@ -302,6 +302,28 @@ priv fn update_recording_clock(mut app: AppState) -> bool
         return false
     }
     let alive = active.session.is_running()
+    if !active.capturing {
+        let now = std.sys.Clock.now()
+        if active.session.is_capturing() {
+            active.capturing = true
+            active.started_ns = now
+            app.recording = .Some(move active)
+            ui_shell.set_recording_state(mut app.shell, true, "0:00")
+            ui_shell.set_status(mut app.shell, "Recording started")
+            return true
+        }
+        let failure = if !alive { "Could not start recording: FFmpeg stopped before capturing. Check screen capture permissions" }
+            else if now - active.started_ns >= RECORDING_START_LIMIT_NS { "Recording did not start within 30 seconds. Check FFmpeg and try again" }
+            else { "" }
+        if failure.is_empty() {
+            app.recording = .Some(move active)
+            return false
+        }
+        app.recording = .None
+        let LiveRecording { session, .. } = move active
+        abandon_recording(mut app, move session, failure)
+        return true
+    }
     let seconds = (std.sys.Clock.now() - active.started_ns) / 1_000_000_000
     app.recording = .Some(move active)
     if !alive {

@@ -159,6 +159,7 @@ pub struct ShellState {
     pub is_recording: bool = false
     pub recording_format: str = "mp4"
     pub recording_elapsed: str = ""
+    pub recording_starting: bool = false
 }
 
 /// Copies editable settings values out of a `ShellConfig` into a fresh `SettingsDraft`.
@@ -259,8 +260,15 @@ pub fn set_status(mut s: ShellState, text: str) {
 }
 
 /// Updates the recording bar after the recorder confirms its actual state.
+/// A recording was launched but has not captured a frame yet. Stop and Cancel stay available.
+pub fn set_recording_starting(mut s: ShellState) {
+    set_recording_state(mut s,true,"")
+    s.recording_starting = true
+}
+
 pub fn set_recording_state(mut s: ShellState, active: bool, elapsed: str) {
     s.is_recording = active
+    s.recording_starting = false
     s.recording_elapsed = if active { elapsed.clone() } else { "" }
 }
 
@@ -1080,7 +1088,9 @@ priv fn draw_recording_card(s: ShellState, colors: Palette, mut v: ui.View<Msg>)
             }
         }
         if s.is_recording {
-            let live_meta = if s.recording_elapsed.trim().is_empty() {
+            let live_meta = if s.recording_starting {
+                "Starting $format..."
+            } else if s.recording_elapsed.trim().is_empty() {
                 "Recording $format"
             } else {
                 "Recording $format  |  ${s.recording_elapsed}"

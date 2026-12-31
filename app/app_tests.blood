@@ -1033,3 +1033,85 @@ test "async stop recording runs off UI thread, guards double-stop, and uses publ
         }
     }
 }
+
+// These tests wait on a real child process, so the pause has to be a real one.
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+// A stand-in for FFmpeg: it logs the ready line only after `delay`, then records until told to stop.
+priv fn slow_start_plan(out: str, delay: str) -> recording.Plan {
+    recording.Plan {
+        capture: recording.Command {
+            program: "sh",
+            args: ["-c", "sleep \"$2\"; echo 'Output #0, mp4' >&2; printf frames > \"$1\"; read line", "sh", out.clone(), delay.clone()],
+            ready: "Output #0",
+        },
+        after_stop: [],
+        temporary: [],
+        output_path: out.clone(),
+    }
+}
+
+test "a slow capture start shows starting and begins the timer at the first frame" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.r#test.TempDir.with_prefix("sxl-record-start")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = desktop_test_state(tmp.path())
+        defer shutdown_app(move app)
+        let launched = std.sys.Clock.now()
+        start_recording_plan(mut app, slow_start_plan(tmp.join("slow.mp4")?, "1"), .Mp4, 160, 120)
+        assert app.shell.is_recording && app.shell.recording_starting
+        assert app.shell.recording_elapsed.is_empty()
+        assert app.shell.status_text == "Starting recording, please wait..."
+        assert !update_recording_clock(mut app)
+        for _ in 0..200 {
+            if update_recording_clock(mut app) { break }
+            pause(50)
+        }
+        assert !app.shell.recording_starting && app.shell.recording_elapsed == "0:00"
+        assert app.shell.status_text == "Recording started"
+        let .Some(active) = move app.recording else { assert false }
+        assert active.capturing && active.started_ns - launched >= 900_000_000
+        app.recording = .Some(move active)
+        handle_ui_action(mut app, .StopRecording)
+        assert history.count(app.db_path)? == 1
+    }
+}
+
+test "a recording that never captures ends with a clear message and saves nothing" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.r#test.TempDir.with_prefix("sxl-record-never")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = desktop_test_state(tmp.path())
+        defer shutdown_app(move app)
+
+        // Stopped by the user while still starting.
+        start_recording_plan(mut app, slow_start_plan(tmp.join("slow.mp4")?, "20"), .Mp4, 160, 120)
+        handle_ui_action(mut app, .StopRecording)
+        assert !app.shell.is_recording && app.recording.is_none()
+        assert app.shell.status_text == "Recording stopped before it started. Nothing was saved"
+
+        // The start limit passes.
+        start_recording_plan(mut app, slow_start_plan(tmp.join("slow.mp4")?, "20"), .Mp4, 160, 120)
+        let .Some(active) = move app.recording else { assert false }
+        active.started_ns -= RECORDING_START_LIMIT_NS
+        app.recording = .Some(move active)
+        assert update_recording_clock(mut app)
+        assert !app.shell.is_recording && app.recording.is_none()
+        assert app.shell.status_text == "Recording did not start within 30 seconds. Check FFmpeg and try again"
+
+        // The program gives up before its first frame.
+        let plan = slow_start_plan(tmp.join("slow.mp4")?, "0")
+        plan.capture.args = ["-c", "exit 1"]
+        start_recording_plan(mut app, plan, .Mp4, 160, 120)
+        for _ in 0..200 {
+            if update_recording_clock(mut app) { break }
+            pause(50)
+        }
+        assert app.recording.is_none() && !app.shell.is_recording
+        assert app.shell.status_text.starts_with("Could not start recording: FFmpeg stopped before capturing")
+        assert !std.sys.Fs.exists(tmp.join("slow.mp4")?)?
+        assert !std.sys.Fs.exists(app.db_path)?
+    }
+}

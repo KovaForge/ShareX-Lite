@@ -27,7 +27,12 @@ pub struct LiveRecording {
     pub width: u64
     pub height: u64
     pub started_ns: u64
+    // False until the capture program has its first frame; `started_ns` is then the launch time.
+    pub capturing: bool
 }
+
+// A first FFmpeg launch can take many seconds on Windows, so wait well beyond that.
+pub const RECORDING_START_LIMIT_NS: u64 = 30_000_000_000u64
 
 pub struct UploadJob {
     pub id: i64
@@ -468,9 +473,15 @@ pub fn start_recording_plan(mut app: AppState, plan: recording.Plan, format: rec
     }
     match move recording.start(plan) {
         .Ok(session) => {
-            app.recording = .Some(LiveRecording { session: move session, format, width, height, started_ns: std.sys.Clock.now() })
-            ui_shell.set_recording_state(mut app.shell, true, "0:00")
-            ui_shell.set_status(mut app.shell, "Recording started")
+            let capturing = session.is_capturing()
+            app.recording = .Some(LiveRecording { session: move session, format, width, height, started_ns: std.sys.Clock.now(), capturing })
+            if capturing {
+                ui_shell.set_recording_state(mut app.shell, true, "0:00")
+                ui_shell.set_status(mut app.shell, "Recording started")
+            } else {
+                ui_shell.set_recording_starting(mut app.shell)
+                ui_shell.set_status(mut app.shell, "Starting recording, please wait...")
+            }
         }
         .Err(_) => {
             app.recording = .None
@@ -567,7 +578,12 @@ pub fn stop_recording(mut app: AppState)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if app.stopping_recording { return }
     let .Some(active) = move std.mem.take(mut app.recording) else { return }
-    let LiveRecording { session, format, width, height, started_ns: _ } = move active
+    let LiveRecording { session, format, width, height, started_ns: _, capturing } = move active
+    if !capturing && !session.is_capturing() {
+        // Nothing has been captured yet, so there is no file to finish.
+        abandon_recording(mut app, move session, "Recording stopped before it started. Nothing was saved")
+        return
+    }
     ui_shell.set_recording_state(mut app.shell, false, "")
     if app.bg is .Some(bg) {
         app.stopping_recording = true
@@ -588,6 +604,14 @@ pub fn stop_recording(mut app: AppState)
     }
     let result = recording.stop(move session)
     let _ = complete_stop_recording(mut app, StopRecordingCompletion { format, width, height, result: move result })
+}
+
+// Ends a recording that never captured a frame.
+pub fn abandon_recording(mut app: AppState, move session: recording.ActiveSession, note: str)
+    needs { std.sys.Fs, std.sys.Process } {
+    let result = recording.cancel(move session)
+    ui_shell.set_recording_state(mut app.shell, false, "")
+    ui_shell.set_status(mut app.shell, if result.is_ok() { note.clone() } else { "$note. Cleanup failed" })
 }
 
 pub fn poll_background_jobs(mut app: AppState) -> PollOutcome

@@ -1034,6 +1034,9 @@ test "async stop recording runs off UI thread, guards double-stop, and uses publ
     }
 }
 
+// These tests wait on a real child process, so the pause has to be a real one.
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 // A stand-in for FFmpeg: it logs the ready line only after `delay`, then records until told to stop.
 priv fn slow_start_plan(out: str, delay: str) -> recording.Plan {
     recording.Plan {
@@ -1063,7 +1066,7 @@ test "a slow capture start shows starting and begins the timer at the first fram
         assert !update_recording_clock(mut app)
         for _ in 0..200 {
             if update_recording_clock(mut app) { break }
-            std.sys.Clock.sleep(std.time.millis(50))
+            pause(50)
         }
         assert !app.shell.recording_starting && app.shell.recording_elapsed == "0:00"
         assert app.shell.status_text == "Recording started"
@@ -1104,7 +1107,7 @@ test "a recording that never captures ends with a clear message and saves nothin
         start_recording_plan(mut app, plan, .Mp4, 160, 120)
         for _ in 0..200 {
             if update_recording_clock(mut app) { break }
-            std.sys.Clock.sleep(std.time.millis(50))
+            pause(50)
         }
         assert app.recording.is_none() && !app.shell.is_recording
         assert app.shell.status_text.starts_with("Could not start recording: FFmpeg stopped before capturing")

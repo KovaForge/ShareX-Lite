@@ -245,6 +245,9 @@ test "live ffmpeg smoke test produces non-empty MP4 and palette GIF" {
     }
 }
 
+// These tests wait on a real child process, so the pause has to be a real one.
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 test "live ffmpeg reports capturing only once its first frame arrives" {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         if !ffmpeg_available() { return }
@@ -264,11 +267,11 @@ test "live ffmpeg reports capturing only once its first frame arrives" {
         }
         let started = std.sys.Clock.now()
         let session = start(plan)?
-        std.sys.Clock.sleep(std.time.millis(500))
+        pause(500)
         assert !session.is_capturing()
         for _ in 0..300 {
             if session.is_capturing() { break }
-            std.sys.Clock.sleep(std.time.millis(50))
+            pause(50)
         }
         assert session.is_capturing()
         assert std.sys.Clock.now() - started >= 1_000_000_000

@@ -597,6 +597,15 @@ test "desktop shortcut IDs and tray commands route to shell capture actions" {
     assert tray_shell_msg(99, false).is_none()
 }
 
+test "a press moves the keyboard to the clicked cover on Windows only" {
+    let down = overlay.CoverMsg.Down { index: 1, x: 0.5, y: 0.5, double_click: false }
+    assert cover_takes_keyboard(.Windows, down)
+    assert !cover_takes_keyboard(.Linux, down)
+    assert !cover_takes_keyboard(.MacOs, down)
+    assert !cover_takes_keyboard(.Windows, overlay.CoverMsg.Move { index: 1, x: 0.5, y: 0.5, shift: false })
+    assert !cover_takes_keyboard(.Windows, overlay.CoverMsg.Up { index: 1, x: 0.5, y: 0.5, shift: false })
+}
+
 test "desktop selection maps mixed-density capture coordinates to one monitor" {
     let shots: Vec<ui.DisplayShot> = [
         ui.DisplayShot {

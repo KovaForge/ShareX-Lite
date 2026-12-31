@@ -344,6 +344,8 @@ priv fn native_image(s: Overlay, area: region_select.Bounds, move marked: annota
         let cy = area.top+y.to_i64()
         // A partial pixel at the selection edge folds into the edge output pixel.
         let ty = (std.num.clamp((cy-m.top)*n.size.y/mh,t.top,t.bottom-1)-t.top).to_u64()
+        // The last output row can start past the selection; the last selected row then marks it too.
+        let ty_end = if y+1 == marked.height { h } else { ty+1 }
         for x in 0..marked.width {
             let cx = area.left+x.to_i64()
             let at = (y*marked.width+x)*4
@@ -356,10 +358,15 @@ priv fn native_image(s: Overlay, area: region_select.Bounds, move marked: annota
             }
             if change == 0 { continue }
             let tx = (std.num.clamp((cx-m.left)*n.size.x/mw,t.left,t.right-1)-t.left).to_u64()
-            let out = ty*w+tx
-            if change > strength[out] {
-                strength[out] = change
-                for k in 0..4 { pixels[out*4+k] = marked.pixels[at+k] }
+            let tx_end = if x+1 == marked.width { w } else { tx+1 }
+            for oy in ty..ty_end {
+                for ox in tx..tx_end {
+                    let out = oy*w+ox
+                    if change > strength[out] {
+                        strength[out] = change
+                        for k in 0..4 { pixels[out*4+k] = marked.pixels[at+k] }
+                    }
+                }
             }
         }
     }

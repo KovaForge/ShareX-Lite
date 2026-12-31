@@ -21,6 +21,7 @@ All notable changes to ShareX-Lite are documented in this file.
 - Pin the Blood packages to the ShareX fork to support native desktop capture and controls.
 
 ### Fixed
+- Record the area you selected on Windows when a display is scaled above 100%, and on displays left of or above the main one.
 - Restricted the Details inspector and all capture actions strictly to visible filtered items so hidden items can no longer be copied, opened, uploaded, or removed.
 - Styled Settings toggle switches in ShareX-Lite's dark and light blue palettes with flush label alignment and high-contrast knobs.
 - Balanced the Recording action card beside Region Capture and Scrolling Capture so Settings fits cleanly at `1280x800` without clipping Hotkeys, with scroll cues on compact viewports.

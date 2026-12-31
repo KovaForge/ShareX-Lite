@@ -39,6 +39,21 @@ test "Windows capture devices and NVENC" {
     assert s.capture.args.contains("-preset") && s.capture.args.contains("veryfast")
 }
 
+test "displays left of or above the primary one can be recorded" {
+    let c = config(.Windows)
+    c.area.x = -380
+    c.area.y = -20
+    let args = plan(c)?.capture.args
+    let at = for i in 0..args.len() { if args[i] == "-offset_x" { break i } } else { 0 }
+    assert args[at + 1] == "-380" && args[at + 2] == "-offset_y" && args[at + 3] == "-20"
+    c.target = .Wayland
+    assert plan(c)?.capture.args.contains("-380,-20 640x480")
+    for target in [Target.X11, Target.DesktopDuplication, Target.MacOS] {
+        c.target = target
+        assert plan(c) is .Err(.InvalidRegion)
+    }
+}
+
 test "macOS crop and audio index" {
     let c = config(.MacOS)
     c.encoder = .VideoToolbox

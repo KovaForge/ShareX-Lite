@@ -13,6 +13,9 @@ pub struct ScreenArea {
     pub pixel_y: u32
     pub pixel_w: u32
     pub pixel_h: u32
+    // Physical pixels on the whole Windows desktop, where a GDI recorder reads.
+    pub desk_x: i32 = 0
+    pub desk_y: i32 = 0
     pub index: u32
 }
 
@@ -111,11 +114,23 @@ pub fn recording_format(format: str) -> recording.Format {
     if format == "gif" { .Gif } else { .Mp4 }
 }
 
+// Blood divides Windows display origins by the lowest scale in use. Halves go towards zero, so a
+// rounded origin never pushes a full-display area past the edge of the desktop.
+priv fn physical_origin(origin: i32, scale: f64) -> i64 {
+    let at = origin.to_f64() * scale
+    if at < 0.0 { (at + 0.5).floor().to_i64() } else { (at - 0.5).ceil().to_i64() }
+}
+
 // The overlay uses the highest backing scale across all displays. Native
 // scrolling takes desktop points. Capture tools use either points or pixels.
 pub fn screen_area(shots: [ui.DisplayShot], area: region_select.Bounds) -> Option<ScreenArea> {
+    if shots.len == 0 { return .None }
     let scale = 1.0
-    for shot in shots { scale = std.num.max(scale, shot.scale) }
+    let low = shots[0].scale
+    for shot in shots {
+        scale = std.num.max(scale, shot.scale)
+        low = std.num.min(low, shot.scale)
+    }
     for i in 0..shots.len {
         let shot = shots[i]
         let ox = shot.origin_x.to_f64()
@@ -141,6 +156,8 @@ pub fn screen_area(shots: [ui.DisplayShot], area: region_select.Bounds) -> Optio
             pixel_x: px, pixel_y: py,
             pixel_w: (ex * shot.pixel_w.to_f64()).round().to_u32() - px,
             pixel_h: (ey * shot.pixel_h.to_f64()).round().to_u32() - py,
+            desk_x: (physical_origin(shot.origin_x, low) + px.to_i64()).to_i32(),
+            desk_y: (physical_origin(shot.origin_y, low) + py.to_i64()).to_i32(),
             index: i.to_u32(),
         })
     }
@@ -399,7 +416,10 @@ pub fn recording_config(area: ScreenArea, format: recording.Format, output: str,
         .MacOS | .DesktopDuplication => recording.Region {
             x: area.pixel_x.to_i64(), y: area.pixel_y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
         }
-        _ => recording.Region {
+        .Windows => recording.Region {
+            x: area.desk_x.to_i64(), y: area.desk_y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
+        }
+        .X11 => recording.Region {
             x: area.x.to_i64(), y: area.y.to_i64(), width: area.pixel_w.to_i64(), height: area.pixel_h.to_i64()
         }
     }
@@ -463,7 +483,7 @@ pub fn begin_recording(mut app: AppState, area: ScreenArea, format: recording.Fo
     }
     let config = recording_config(area, format, path, target, display, screen)
     let .Ok(plan) = recording.plan(config) else {
-        ui_shell.set_status(mut app.shell, "This selection cannot be recorded. Try a larger area on the primary display")
+        ui_shell.set_status(mut app.shell, "This selection cannot be recorded. Try a larger area")
         return
     }
     let .Ok(even) = recording.even_region(config.area) else { return }

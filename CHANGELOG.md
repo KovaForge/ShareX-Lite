@@ -22,6 +22,7 @@ All notable changes to ShareX-Lite are documented in this file.
 - Pin the Blood packages to the ShareX fork to support native desktop capture and controls.
 
 ### Fixed
+- Keep long MP4 recordings. Finishing a large file could take more than 8 seconds, and the recording was then deleted. The limit is now 2 minutes.
 - Press Backspace to erase typed characters with the Text tool.
 - Type with the Text tool on any display on Windows. With two or more displays, the text was often lost.
 - Save and copy a region from a lower-scaled display at its real size. Beside a more highly scaled display, captures came out enlarged.

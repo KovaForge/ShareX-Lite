@@ -257,7 +257,11 @@ pub fn plan(c: Config) -> Result<Plan, PlanError> {
     .Ok(Plan { capture: move capture, after_stop: move steps, temporary: move files, output_path: c.output.clone() })
 }
 
-priv const STOP_TIMEOUT_NS: u64 = 8_000_000_000u64
+// With `+faststart` FFmpeg rewrites the whole MP4 after the stop request, so finalising takes
+// longer the bigger the file is, and a timeout deletes the recording. 120 s allows about 6 GB
+// (roughly 100 minutes at 8 Mbit/s) on a hard disk that rewrites 50 MB/s. This is an estimate,
+// not a measurement, and it stays bounded because quitting waits for finalising too.
+priv const STOP_TIMEOUT_NS: u64 = 120_000_000_000u64
 
 /// Live recording child process handle managed by `start`, `stop`, and `cancel`.
 /// All capture outputs, intermediates, and logs are staged inside an exclusive

@@ -408,12 +408,16 @@ priv fn parse_curl_response(stdout: str, public_url: str) -> Result<UploadResult
     }
 }
 
-priv fn run_curl_upload_with_env(signed: SignedPut, file_path: str, curl_env: Vec<str>) -> Result<UploadResult, UploadError> needs { std.sys.Process } {
+priv fn upload_aborted() -> UploadError { .Process { detail: "upload aborted" } }
+
+priv fn run_curl_upload_with_env(signed: SignedPut, file_path: str, curl_env: Vec<str>, abort: || -> bool) -> Result<UploadResult, UploadError> needs { std.sys.Process } {
     let cfg = build_curl_config(signed, file_path)?
     let public_url = signed.destination.public_url.clone()
     let cmd = std.sys.command(curl_program())
     cmd.args = curl_args()
     cmd.env = .Some(filter_curl_env(curl_env, std.os.target() is .Windows))
+    // Reading and signing a large file takes a while, so ask again before starting curl.
+    if abort() { return .Err(upload_aborted()) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed to spawn curl ($kind at $path)" })
     }
@@ -425,6 +429,16 @@ priv fn run_curl_upload_with_env(signed: SignedPut, file_path: str, curl_env: Ve
         }
     }
     child.close_stdin()
+    loop {
+        if abort() {
+            std.sys.IoChild.abort(move child)
+            return .Err(upload_aborted())
+        }
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(100_000_000)
+        if waited is .Ok(.None) { continue }
+        // Exited, or the wait itself failed: `close` reports either.
+        break
+    }
     let output = std.sys.IoChild.close(move child) catch {
         std.sys.IoError { kind, path } => return .Err(.Process { detail: "failed waiting for curl ($kind at $path)" })
     }
@@ -440,7 +454,7 @@ priv fn run_curl_upload_with_env(signed: SignedPut, file_path: str, curl_env: Ve
 }
 
 priv fn run_curl_upload(signed: SignedPut, file_path: str) -> Result<UploadResult, UploadError> needs { std.sys.Env, std.sys.Process } {
-    run_curl_upload_with_env(signed, file_path, sanitized_curl_env())
+    run_curl_upload_with_env(signed, file_path, sanitized_curl_env(), { => false })
 }
 
 /// Signs and uploads `file_path` to S3 using a pre-snapshotted child environment (safe on worker threads).
@@ -453,6 +467,20 @@ pub fn upload_file_with_env(
     amz_date: str,
     curl_env: Vec<str>,
 ) -> Result<UploadResult, UploadError> needs { std.sys.Fs, std.sys.Process } {
+    upload_file_abortable(config, object_name, content_type, file_path, creds, amz_date, curl_env, { => false })
+}
+
+/// Like `upload_file_with_env`, but kills `curl` soon after `abort` first returns true.
+pub fn upload_file_abortable(
+    config: Config,
+    object_name: str,
+    content_type: str,
+    file_path: str,
+    creds: Credentials,
+    amz_date: str,
+    curl_env: Vec<str>,
+    abort: || -> bool,
+) -> Result<UploadResult, UploadError> needs { std.sys.Fs, std.sys.Process } {
     if file_path.is_empty() || file_path.contains("\r") || file_path.contains("\n") || file_path.contains("\0") {
         return .Err(.InvalidConfig { detail: "invalid upload file path" })
     }
@@ -463,7 +491,7 @@ pub fn upload_file_with_env(
         .Ok(s) => s,
         .Err(error) => return .Err(.Sign { error }),
     }
-    run_curl_upload_with_env(signed, file_path, curl_env)
+    run_curl_upload_with_env(signed, file_path, curl_env, abort)
 }
 
 /// Signs and uploads the file at `file_path` to S3 using system `curl` (OS TLS).

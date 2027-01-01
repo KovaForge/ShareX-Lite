@@ -78,6 +78,7 @@ pub struct PollOutcome {
     pub notifications: Vec<str>
 }
 
+// Dropping the job sender, as quitting does, aborts the running upload and drops queued ones.
 pub fn run_upload_worker(
     req: std.sync.Channel<UploadJob>,
     done: std.sync.Sink<UploadCompletion>,
@@ -86,8 +87,10 @@ pub fn run_upload_worker(
         let job = req.recv() catch {
             std.sync.ChannelClosed => break
         }
+        if std.sync.Channel.is_closed(req) { break }
         let UploadJob { id, config, filename, mime, path, creds, amz_date, curl_env, note_prefix } = move job
-        let result = s3.upload_file_with_env(config, filename, mime, path, creds, amz_date, curl_env)
+        let result = s3.upload_file_abortable(config, filename, mime, path, creds, amz_date, curl_env,
+            { => std.sync.Channel.is_closed(req) })
         let sent = done.send(UploadCompletion { id, result: move result, note_prefix: move note_prefix })
         if sent.is_err() { break }
     }

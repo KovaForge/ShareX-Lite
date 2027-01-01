@@ -23,6 +23,7 @@ All notable changes to ShareX-Lite are documented in this file.
 
 ### Fixed
 - Upload to S3 with curl 8.23. Every upload failed before it connected.
+- Quit promptly while uploading to S3. The running upload is stopped and waiting ones are not started. The files stay in your history.
 - Keep long MP4 recordings. Finishing a large file could take more than 8 seconds, and the recording was then deleted. The limit is now 2 minutes.
 - Press Backspace to erase typed characters with the Text tool.
 - Type with the Text tool on any display on Windows. With two or more displays, the text was often lost.

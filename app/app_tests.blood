@@ -1115,3 +1115,62 @@ test "a recording that never captures ends with a clear message and saves nothin
         assert !std.sys.Fs.exists(app.db_path)?
     }
 }
+
+// A server that accepts the connection and never answers, so curl would wait out its time limits.
+priv fn silent_upload_job(port: u16, id: i64, path: str) -> UploadJob needs { std.sys.Env } {
+    let curl_env = s3.sanitized_curl_env()
+    curl_env.push("NO_PROXY=127.0.0.1")
+    UploadJob {
+        id,
+        config: s3.Config {
+            bucket: "test-bucket", aws_region: "us-east-1", endpoint: "https://127.0.0.1:$port", path_style: true
+        },
+        filename: "shot.png",
+        mime: "image/png",
+        path: path.clone(),
+        creds: s3.Credentials { access_key_id: "AKIAEXAMPLEKEY", secret_access_key: "secret-example-key" },
+        amz_date: "20260102T030405Z",
+        curl_env: move curl_env,
+        note_prefix: "",
+    }
+}
+
+test "closing the upload queue aborts the running curl and drops queued uploads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-upload-abort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("shot.png")?
+        std.sys.write_text(path, "data")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+            reuse_addr: false, reuse_port: false, backlog: 8, v6_only: .None
+        })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let upload_req = std.sync.Channel.unbounded<UploadJob>()
+            let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+            let upload_tx = upload_req.sink()
+            let upload_done_tx = upload_res.sink()
+            defer {
+                std.sync.Sink.release(move upload_done_tx)
+                std.sync.Channel.release(move upload_req)
+                std.sync.Channel.release(move upload_res)
+            }
+            let upload_task = fork { run_upload_worker(upload_req, upload_done_tx) }
+
+            let _ = upload_tx.try_send(silent_upload_job(port, 1, path))
+            let _ = upload_tx.try_send(silent_upload_job(port, 2, path))
+            // Still waiting on the server, so curl is running.
+            assert upload_res.recv_timeout(1_000_000_000) is .Err(_)
+
+            let quit = std.sys.Clock.now()
+            std.sync.Sink.release(move upload_tx)
+            std.tasks.Task.join_ok(move upload_task)
+            assert std.sys.Clock.now() - quit < 5_000_000_000
+
+            assert upload_res.try_recv() is .Ok(UploadCompletion { id: 1, result: .Err(.Process { .. }), .. })
+            assert upload_res.try_recv() is .Err(_)
+        }
+    }
+}

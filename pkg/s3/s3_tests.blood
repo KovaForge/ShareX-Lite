@@ -183,7 +183,8 @@ test "curl_args disables config first enforces https and keeps secrets out of ar
     assert args.contains("--proto")
     assert args.contains("=https")
     assert args.contains("--proto-redir")
-    assert args.contains("-all")
+    // curl 8.23 rejects "-all" and exits before connecting, which failed every upload.
+    assert !args.contains("-all")
     assert args.contains("--connect-timeout")
     assert args.contains("15")
     assert args.contains("--max-time")

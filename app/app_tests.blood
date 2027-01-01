@@ -1115,3 +1115,147 @@ test "a recording that never captures ends with a clear message and saves nothin
         assert !std.sys.Fs.exists(app.db_path)?
     }
 }
+
+// A server that accepts the connection and never answers, so curl would wait out its time limits.
+priv fn silent_upload_job(port: u16, id: i64, path: str) -> UploadJob needs { std.sys.Env } {
+    let curl_env = s3.sanitized_curl_env()
+    curl_env.push("NO_PROXY=127.0.0.1")
+    UploadJob {
+        id,
+        config: s3.Config {
+            bucket: "test-bucket", aws_region: "us-east-1", endpoint: "https://127.0.0.1:$port", path_style: true
+        },
+        filename: "shot.png",
+        mime: "image/png",
+        path: path.clone(),
+        creds: s3.Credentials { access_key_id: "AKIAEXAMPLEKEY", secret_access_key: "secret-example-key" },
+        amz_date: "20260102T030405Z",
+        curl_env: move curl_env,
+        note_prefix: "",
+    }
+}
+
+test "closing the upload queue aborts the running curl and drops queued uploads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sxl-upload-abort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("shot.png")?
+        std.sys.write_text(path, "data")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+            reuse_addr: false, reuse_port: false, backlog: 8, v6_only: .None
+        })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let upload_req = std.sync.Channel.unbounded<UploadJob>()
+            let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+            let upload_tx = upload_req.sink()
+            let upload_done_tx = upload_res.sink()
+            defer {
+                std.sync.Sink.release(move upload_done_tx)
+                std.sync.Channel.release(move upload_req)
+                std.sync.Channel.release(move upload_res)
+            }
+            let upload_task = fork { run_upload_worker(upload_req, upload_done_tx) }
+
+            let _ = upload_tx.try_send(silent_upload_job(port, 1, path))
+            let _ = upload_tx.try_send(silent_upload_job(port, 2, path))
+            // Still waiting on the server, so curl is running.
+            assert upload_res.recv_timeout(1_000_000_000) is .Err(_)
+
+            let quit = std.sys.Clock.now()
+            std.sync.Sink.release(move upload_tx)
+            std.tasks.Task.join_ok(move upload_task)
+            assert std.sys.Clock.now() - quit < 5_000_000_000
+
+            assert upload_res.try_recv() is .Ok(UploadCompletion { id: 1, result: .Err(.Process { .. }), .. })
+            assert upload_res.try_recv() is .Err(_)
+        }
+    }
+}
+
+// A capture that runs until it is told to stop, then either writes its file or fails.
+priv fn finalising_plan(out: str, fails: bool) -> recording.Plan {
+    let capture = if std.os.target() is .Windows {
+        let codec = if fails { "no-such-codec" } else { "mpeg4" }
+        recording.Command {
+            args: ["-n", "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-c:v", codec, out.clone()]
+        }
+    } else {
+        let end = if fails { "exit 1" } else { "printf frames > \"$1\"" }
+        recording.Command { program: "sh", args: ["-c", "read line; $end", "sh", out.clone()] }
+    }
+    recording.Plan { capture: move capture, after_stop: [], temporary: [], output_path: out.clone() }
+}
+
+// Stops a recording and quits before the stop worker has taken the job. Returns the history rows
+// and whether the upload queue was already closed when the worker started.
+priv fn rows_after_quitting_while_finalising(directory: str, out: str, fails: bool) -> (u64, bool)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let app = desktop_test_state(directory)
+    app.settings.s3.enabled = true
+    let db_path = app.db_path.clone()
+    let upload_closed = false
+    scope {
+        let upload_req = std.sync.Channel.unbounded<UploadJob>()
+        let upload_res = std.sync.Channel.unbounded<UploadCompletion>()
+        let stop_req = std.sync.Channel.unbounded<StopRecordingJob>()
+        let stop_res = std.sync.Channel.unbounded<StopRecordingCompletion>()
+        let stop_done_tx = stop_res.sink()
+        let upload_tx = upload_req.sink()
+        let stop_tx = stop_req.sink()
+        defer {
+            std.sync.Sink.release(move stop_done_tx)
+            std.sync.Channel.release(move upload_req)
+            std.sync.Channel.close_drain(move stop_req) { move job =>
+                let _ = recording.cancel(move job.session)
+            }
+        }
+        let worker = fork {
+            pause(500)
+            let closed = std.sync.Channel.is_closed(upload_req)
+            run_stop_recording_worker(stop_req, stop_done_tx)
+            closed
+        }
+        attach_bg_workers(mut app, BgWorkers {
+            upload_tx: move upload_tx,
+            upload_rx: move upload_res,
+            stop_tx: move stop_tx,
+            stop_rx: move stop_res,
+        })
+        start_recording_plan(mut app, finalising_plan(out, fails), .Mp4, 160, 120)
+        handle_ui_action(mut app, .StopRecording)
+        assert app.stopping_recording
+        shutdown_app(move app)
+        upload_closed = std.tasks.Task.join_ok(move worker)
+    }
+    let _ = try history.init(db_path)
+    let rows = match try history.count(db_path) {
+        .Ok(count) => count
+        .Err(_) => 99
+    }
+    (rows, upload_closed)
+}
+
+test "quitting while a recording finalises saves its history row and a failed one adds none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows {
+            let command = std.sys.command("ffmpeg")
+            std.sys.arg(mut command, "-version")
+            let available: Option<std.sys.Output> = try std.sys.Process.run(command)
+            if available.is_none() { return }
+        }
+        let tmp = std.r#test.TempDir.with_prefix("sxl-quit-finalise")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let kept = tmp.join("kept.mp4")?
+        let (rows, upload_closed) = rows_after_quitting_while_finalising(tmp.path(), kept, false)
+        assert rows == 1 && upload_closed
+        assert std.sys.Fs.exists(kept)?
+
+        let other = std.r#test.TempDir.with_prefix("sxl-quit-failed")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let (failed_rows, _) = rows_after_quitting_while_finalising(other.path(), other.join("lost.mp4")?, true)
+        assert failed_rows == 0
+    }
+}

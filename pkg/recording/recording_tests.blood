@@ -413,3 +413,24 @@ test "high-volume stderr does not deadlock and stop timeout aborts cleanly" {
         assert !std.sys.Fs.exists(stuck_stage)?
     }
 }
+
+test "a capture that needs more than 8 seconds to finalise is kept" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !sh_available() { return }
+        let dir = std.r#test.TempDir.with_prefix("sxl-rec-slow-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out = dir.join("slow.mp4")?
+        let slow_plan = Plan {
+            capture: Command {
+                program: "sh",
+                args: ["-c", "read line; sleep 9; printf whole > \"$1\"", "sh", out.clone()],
+            },
+            after_stop: [],
+            temporary: [],
+            output_path: out.clone(),
+        }
+        let session = start(slow_plan)?
+        let saved = stop(move session)?
+        assert saved.path == out && saved.byte_size == 5
+    }
+}

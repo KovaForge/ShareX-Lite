@@ -554,12 +554,16 @@ priv fn mac_screen_source(target: recording.Target, index: u32) -> Option<u64> n
     mac_video_index(result.stderr, index)
 }
 
+priv fn recording_kind(format: recording.Format) -> history.CaptureKind {
+    if format is .Gif { .VideoGif } else { .VideoMp4 }
+}
+
 pub fn complete_stop_recording(mut app: AppState, move done: StopRecordingCompletion) -> Option<str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     app.stopping_recording = false
     ui_shell.set_recording_state(mut app.shell, false, "")
     let StopRecordingCompletion { format, width, height, result } = move done
-    let kind: history.CaptureKind = if format is .Gif { .VideoGif } else { .VideoMp4 }
+    let kind = recording_kind(format)
     let .Ok(output) = result else {
         ui_shell.set_status(mut app.shell, "Recording did not finish. Check the encoder and screen capture permissions")
         return .None
@@ -681,7 +685,35 @@ pub fn attach_bg_workers(mut app: AppState, move workers: BgWorkers) {
     app.bg = .Some(move workers)
 }
 
-pub fn shutdown_app(move app: AppState) needs { std.sys.Fs, std.sys.Process } {
+// Quitting keeps a recording that is still finalising: the published file gets its history row.
+// Without `Env` or a notification host here, it cannot upload, use the clipboard or notify.
+priv fn finish_bg_workers(mut app: AppState, move workers: BgWorkers) needs { std.sys.Clock, std.sys.Fs } {
+    let BgWorkers { upload_tx, upload_rx, stop_tx, stop_rx } = move workers
+    // Uploads first: this aborts them, so they never wait behind the recording. The stop worker
+    // still takes a queued job after its sender is gone.
+    std.sync.Sink.release(move upload_tx)
+    std.sync.Sink.release(move stop_tx)
+    if app.stopping_recording {
+        // The stop worker answers every job, and `recording.stop` bounds the capture wait.
+        match try stop_rx.recv() {
+            .Ok(done) => {
+                let StopRecordingCompletion { format, width, height, result } = move done
+                if result is .Ok(output) {
+                    let _ = record_artifact(mut app, recording_kind(format), output.path, width, height, output.byte_size)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    std.sync.Channel.close(upload_rx)
+    std.sync.Channel.release(move upload_rx)
+    std.sync.Channel.close(stop_rx)
+    std.sync.Channel.release(move stop_rx)
+}
+
+pub fn shutdown_app(move app: AppState) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let running = std.mem.take(mut app.bg)
+    if move running is .Some(workers) { finish_bg_workers(mut app, move workers) }
     let AppState { recording: active_recording, bg, .. } = move app
     if move active_recording is .Some(active) {
         let LiveRecording { session, .. } = move active

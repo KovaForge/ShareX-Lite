@@ -380,7 +380,7 @@ priv fn poll_desktop(mut desk: Desktop, mut runner: ui.app.Runner<DeskWindow, De
     }
 }
 
-priv fn shutdown_desktop(move desk: Desktop) needs { std.sys.Fs, std.sys.Process, ui.TrayHost, ui.GlobalShortcutsHost } {
+priv fn shutdown_desktop(move desk: Desktop) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, ui.TrayHost, ui.GlobalShortcutsHost } {
     let Desktop { app, tray_icon, portal, .. } = move desk
     shutdown_app(move app)
     if tray_icon is .Some(opened) {

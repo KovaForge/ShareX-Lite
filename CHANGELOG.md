@@ -22,6 +22,7 @@ All notable changes to ShareX-Lite are documented in this file.
 - Pin the Blood packages to the ShareX fork to support native desktop capture and controls.
 
 ### Fixed
+- Keep a recording in your history if you quit while it is still finishing. The app closes after the file is saved, and does not upload or copy it.
 - Upload to S3 with curl 8.23. Every upload failed before it connected.
 - Quit promptly while uploading to S3. The running upload is stopped and waiting ones are not started. The files stay in your history.
 - Keep long MP4 recordings. Finishing a large file could take more than 8 seconds, and the recording was then deleted. The limit is now 2 minutes.
